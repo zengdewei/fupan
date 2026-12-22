@@ -1,0 +1,5 @@
+# 复盘助手 运行依赖
+# 安装：pip install -r requirements.txt
+# 国内加速：pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/
+
+PySide6>=6.8,<7

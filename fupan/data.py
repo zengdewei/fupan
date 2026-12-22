@@ -2,6 +2,8 @@
 import datetime as dt
 import json
 import os
+import time
+import urllib.error
 import urllib.request
 
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
@@ -22,10 +24,21 @@ def base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def _get(url):
+def _get(url, tries=3):
+    """GET 并返回文本。连接被对方掐断（RemoteDisconnected）或超时时稍等后重试。"""
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return r.read().decode("utf-8")
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or i == tries - 1:
+                raise
+        except (urllib.error.URLError, OSError):
+            if i == tries - 1:
+                raise ConnectionError("无法连接东方财富，连接被对方关闭。刚连续刷新过的话请过几分钟再试；"
+                                      "一直失败请检查网络或代理设置") from None
+        time.sleep(1 + 2 * i)
 
 
 def secid(code):

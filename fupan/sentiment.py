@@ -21,28 +21,33 @@ def _db():
 
 
 def _pool(kind, day):
-    """kind: ZT 涨停池 / ZB 炸板池 / DT 跌停池。"""
+    """kind: ZT 涨停池 / ZB 炸板池 / DT 跌停池。
+
+    每个池只认自己的排序字段，用错了接口不报错，而是返回 tc 正常、pool 为空：跌停池必须按 fund 排序。
+    """
     url = ("https://push2ex.eastmoney.com/getTopic%sPool?ut=%s&dpt=wz.ztzt&Pageindex=0&pagesize=500"
-           "&sort=fbt:asc&date=%s" % (kind, UT, day))
+           "&sort=%s&date=%s" % (kind, UT, "fund:asc" if kind == "DT" else "fbt:asc", day))
     data = json.loads(D._get(url)).get("data") or {}
     return data.get("pool") or [], data.get("qdate")
 
 
 def fetch():
-    """抓取当前（最近一个交易日）的市场快照并入库，返回 day。"""
-    url = ("https://push2.eastmoney.com/api/qt/clist/get?pn=%d&pz=100&po=1&np=1&fltt=2&invt=2&fid=f3"
-           "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23&fields=f3")
-    up = down = total = 0
-    while total < 6000:  # 接口每页最多 100 条，分页取完全部 A 股
-        data = json.loads(D._get(url % (total // 100 + 1))).get("data") or {}
-        rows = data.get("diff") or []
-        if not rows:
-            break
-        vals = [r["f3"] for r in rows if isinstance(r.get("f3"), (int, float))]
-        up += sum(1 for v in vals if v > 0)
-        down += sum(1 for v in vals if v < 0)
-        total += len(rows)
-    flat = total - up - down
+    """抓取当前（最近一个交易日）的市场快照并入库，返回 day。
+
+    涨跌家数和成交额一次请求取回：上证指数、深证成指两个指数各自带有
+    f104 上涨家数 / f105 下跌家数 / f106 平盘家数 / f6 成交额，相加即全市场。
+    （不用 clist 行情列表接口：那个接口要分 55 页以上串行翻页，又慢又容易被对方直接断开连接。）
+    """
+    url = "https://push2.eastmoney.com/api/qt/ulist.np/get?secids=1.000001,0.399001&fields=f12,f6,f104,f105,f106"
+    diff = json.loads(D._get(url)).get("data", {}).get("diff") or []
+    if isinstance(diff, dict):  # 个别情况下接口按 {序号: 行} 返回
+        diff = list(diff.values())
+    if not diff or not all(isinstance(x.get(k), (int, float)) for x in diff for k in ("f104", "f105", "f106")):
+        raise ValueError("没有取到涨跌家数，东方财富接口可能已调整")
+    up = sum(x["f104"] for x in diff)
+    down = sum(x["f105"] for x in diff)
+    flat = sum(x["f106"] for x in diff)
+    amount = sum(x.get("f6") or 0 for x in diff)
 
     today = dt.date.today().strftime("%Y%m%d")
     zt, qdate = _pool("ZT", today)
@@ -50,10 +55,6 @@ def fetch():
     dtp, _ = _pool("DT", today)
     qdate = str(qdate or "")
     day = "%s-%s-%s" % (qdate[:4], qdate[4:6], qdate[6:]) if qdate else dt.date.today().isoformat()
-
-    url = "https://push2.eastmoney.com/api/qt/ulist.np/get?secids=1.000001,0.399001&fields=f6"
-    diff = json.loads(D._get(url)).get("data", {}).get("diff") or []
-    amount = sum(x.get("f6") or 0 for x in diff)
 
     pool = [{"c": x["c"], "n": x["n"], "lbc": x.get("lbc", 1), "hybk": x.get("hybk", ""),
              "fbt": x.get("fbt", 0), "zbc": x.get("zbc", 0)} for x in zt]
