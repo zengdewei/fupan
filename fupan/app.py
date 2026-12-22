@@ -4,6 +4,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import sys
 
 from PySide6.QtCore import QDate, QThread, Qt, Signal
@@ -11,7 +12,7 @@ from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QApplication, QDateEdit, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
-    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+    QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 
 import data as D
 import journal as J
@@ -169,23 +170,21 @@ class Worker(QThread):
             self.fail.emit(str(e))
 
 
-def fetch_alerts(items, holidays, only_code=None):
-    """刷新自选股异动。only_code 指定时只强制刷新该只股票（其余读缓存）。"""
+def fetch_alerts(items, holidays, only_code=None, force_all=False):
+    """刷新自选股异动。
+
+    - force_all=True：全部强制重新拉取（忽略缓存）。
+    - only_code 指定某只：只强制刷新该只，其余读缓存。
+    - 其余情况：全部走缓存，当天已拉过则直接读缓存。
+    """
     idx_cache, results = {}, []
     for it in items:
         code = it["code"]
         icode, _ = D.index_for(code)
         if icode not in idx_cache:
-            # 指数行情也走缓存（收盘后不变）
             idx_cache[icode] = D.kline(icode, D.market_of(icode), 90)
-        if only_code and code != only_code:
-            # 未指定的股票：用缓存（若已缓存则不再请求）
-            D.force_refresh = False
-            rows = D.kline(code, D.market_of(code), 90)
-        else:
-            D.force_refresh = True
-            rows = D.kline(code, D.market_of(code), 90)
-            D.force_refresh = False
+        force = force_all or (only_code is not None and code == only_code)
+        rows = D.kline(code, D.market_of(code), 90, force=force)
         results.append(R.analyze(code, it["name"], rows, idx_cache[icode], holidays))
     return results
 
@@ -230,6 +229,7 @@ class AlertTab(QWidget):
         self.results = []
         self.thread = None
         self._last_only = None
+        self._last_force = False
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("输入 6 位代码后回车添加")
         self.edit.setFixedWidth(190)
@@ -274,7 +274,7 @@ class AlertTab(QWidget):
         self.edit.returnPressed.connect(self.add)
         b_add.clicked.connect(self.add)
         b_del.clicked.connect(self.remove)
-        b_ref.clicked.connect(self.refresh)
+        b_ref.clicked.connect(self.refresh_force)
         b_one.clicked.connect(self.refresh_one)
         self.summary.setContextMenuPolicy(Qt.CustomContextMenu)
         self.summary.customContextMenuRequested.connect(self.context_menu)
@@ -296,7 +296,7 @@ class AlertTab(QWidget):
         self.items.append({"code": code, "name": name})
         save_watch(self.items)
         self.edit.clear()
-        self.refresh()
+        self.refresh(only_code=code)
 
     def remove(self):
         r = self.summary.currentRow()
@@ -306,18 +306,24 @@ class AlertTab(QWidget):
             self.results = []
             self.paint_summary()
 
-    def refresh(self, only_code=None):
+    def refresh(self, only_code=None, force_all=False):
         if not self.items or self.thread:
             return
         self._last_only = only_code
+        self._last_force = force_all
         if only_code:
             self.status.setText("正在更新 %s …" % only_code)
+        elif force_all:
+            self.status.setText("正在强制刷新全部…")
         else:
-            self.status.setText("正在刷新…")
-        self.thread = Worker(lambda: fetch_alerts(self.items, D.load_holidays(), only_code))
+            self.status.setText("正在加载（已缓存则直接读取）…")
+        self.thread = Worker(lambda: fetch_alerts(self.items, D.load_holidays(), only_code, force_all))
         self.thread.done.connect(self.on_done)
         self.thread.fail.connect(self.on_fail)
         self.thread.start()
+
+    def refresh_force(self):
+        self.refresh(force_all=True)
 
     def refresh_one(self):
         r = self.summary.currentRow()
@@ -346,14 +352,17 @@ class AlertTab(QWidget):
     def on_done(self, results):
         self.results = results
         self.thread = None
+        day = results[0]["day"] if results else "-"
         if getattr(self, "_last_only", None):
             name = next((r["name"] for r in results if r["code"] == self._last_only), self._last_only)
-            self.status.setText("已更新 %s，其余自选股使用缓存（收盘后行情不变，无需重复拉取）。行情截至 %s。"
-                                % (name, results[0]["day"] if results else "-"))
-            self._last_only = None
+            self.status.setText("已更新 %s，其余自选股使用缓存。行情截至 %s。" % (name, day))
+        elif getattr(self, "_last_force", False):
+            self.status.setText("已强制刷新 %d 只，行情截至 %s。触发价假设期间指数与个股平盘、最后一天补足缺口；灰色表示连续涨停也难达到。"
+                                % (len(results), day))
         else:
-            self.status.setText("已更新 %d 只，行情截至 %s。触发价假设期间指数与个股平盘、最后一天补足缺口；灰色表示连续涨停也难达到。"
-                                % (len(results), results[0]["day"] if results else "-"))
+            self.status.setText("已加载 %d 只（当天已拉过的直接读缓存），行情截至 %s。" % (len(results), day))
+        self._last_only = None
+        self._last_force = False
         self.paint_summary()
         if results:
             self.summary.selectRow(0)
@@ -404,6 +413,117 @@ class AlertTab(QWidget):
         self.detail.resizeRowsToContents()
 
 
+def _md_inline(text):
+    """处理行内：**加粗**、*斜体*。先转义 HTML。"""
+    import html as _html
+    text = _html.escape(text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", text)
+    return text
+
+
+def md_to_html(md):
+    """轻量 Markdown → HTML，支持标题、列表、表格、图片、加粗、段落。"""
+    lines = md.splitlines()
+    out = []
+    i = 0
+    in_list = False
+    in_para = []
+    table = None  # 当前表格的列对齐 / 是否已输出表头
+
+    def flush_para():
+        nonlocal in_para
+        if in_para:
+            out.append("<p>" + " ".join(in_para) + "</p>")
+            in_para = []
+
+    def close_list():
+        nonlocal in_list
+        if in_list:
+            out.append("</ul>")
+            in_list = False
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+
+        # 空行
+        if not stripped:
+            flush_para()
+            close_list()
+            i += 1
+            continue
+
+        # 图片 ![](images/x.png)
+        m = re.match(r"^!\[.*?\]\((.+?)\)$", stripped)
+        if m:
+            flush_para()
+            close_list()
+            out.append('<img src="%s" style="max-width:100%%;border-radius:4px;">' % _md_inline(m.group(1)))
+            i += 1
+            continue
+
+        # 标题
+        m = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if m:
+            flush_para()
+            close_list()
+            level = len(m.group(1))
+            out.append("<h%d>%s</h%d>" % (level, _md_inline(m.group(2)), level))
+            i += 1
+            continue
+
+        # 无序列表
+        if stripped.startswith("- "):
+            flush_para()
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            out.append("<li>" + _md_inline(stripped[2:]) + "</li>")
+            i += 1
+            continue
+
+        # 表格：当前行含 |，且下一行是 |---| 分隔行
+        if "|" in stripped and i + 1 < len(lines) and re.match(r"^\s*\|?[\s:|-]+\|[\s:|-]*$", lines[i + 1]):
+            flush_para()
+            close_list()
+            header = [c.strip() for c in stripped.strip("|").split("|")]
+            out.append("<table><thead><tr>" + "".join("<th>%s</th>" % _md_inline(c) for c in header) + "</tr></thead><tbody>")
+            i += 2  # 跳过分隔行
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                out.append("<tr>" + "".join("<td>%s</td>" % _md_inline(c) for c in cells) + "</tr>")
+                i += 1
+            out.append("</tbody></table>")
+            continue
+
+        # 普通段落
+        in_para.append(_md_inline(stripped))
+        i += 1
+
+    flush_para()
+    close_list()
+    return "\n".join(out)
+
+
+CSS_PREVIEW = """
+body { font-family: "Microsoft YaHei UI","Microsoft YaHei",sans-serif; font-size: 14px; line-height: 1.7;
+       color: #1f2329; margin: 16px; }
+h1 { font-size: 22px; border-bottom: 1px solid #e6e8ec; padding-bottom: 8px; margin: 18px 0 12px; }
+h2 { font-size: 18px; margin: 16px 0 10px; }
+h3 { font-size: 16px; margin: 14px 0 8px; }
+p { margin: 8px 0; }
+ul { margin: 8px 0; padding-left: 22px; }
+li { margin: 3px 0; }
+table { border-collapse: collapse; margin: 10px 0; width: 100%; }
+th, td { border: 1px solid #e6e8ec; padding: 6px 10px; text-align: left; }
+th { background: #f7f8fa; font-weight: 600; }
+tr:nth-child(even) td { background: #fafbfc; }
+img { max-width: 100%; border-radius: 4px; }
+b { font-weight: 600; }
+"""
+
+
 class MdEditor(QPlainTextEdit):
     """Markdown 编辑器，支持直接粘贴截图（存为图片文件并插入链接）。"""
 
@@ -423,39 +543,57 @@ class NoteTab(QWidget):
         self.get_results, self.get_trades, self.get_market = get_results, get_trades, get_market
         self.current = None
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索关键词或 #标签")
+        self.search.setPlaceholderText("搜索笔记…")
         self.files = QListWidget()
-        self.files.setMinimumWidth(230)
-        b_week, b_month = QPushButton("生成本周复盘"), QPushButton("生成本月复盘")
+        self.files.setFixedWidth(180)
+        # 「生成复盘」合并为下拉菜单（周 / 月）
+        b_review = QPushButton("生成复盘")
+        self.review_menu = QMenu(self)
+        self.review_menu.addAction("生成本周复盘", lambda: self.make_review("周"))
+        self.review_menu.addAction("生成本月复盘", lambda: self.make_review("月"))
+        b_review.setMenu(self.review_menu)
+        b_del_note = QPushButton("删除")
+        b_del_note.setObjectName("danger")
+        b_open = QPushButton("打开文件夹")
         self.date = QDateEdit(QDate.currentDate())
         self.date.setCalendarPopup(True)
         self.date.setDisplayFormat("yyyy-MM-dd")
-        self.date.setFixedWidth(120)
-        b_new, b_save, b_open = QPushButton("按模板新建当日笔记"), QPushButton("保存"), QPushButton("打开笔记文件夹")
+        self.date.setFixedWidth(118)
+        b_new, b_save = QPushButton("新建当日笔记"), QPushButton("保存")
         b_new.setObjectName("primary")
         self.hint = QLabel("")
         self.hint.setObjectName("muted")
         self.editor = MdEditor()
         self.editor.setFont(QFont("Consolas", 11))
+        self.preview = QTextBrowser()
+        self.preview.setOpenExternalLinks(True)
+        # 编辑 / 预览 切换（同一位置只显示一种）
+        self.toggle = QPushButton("预览")
+        self.toggle.setCheckable(True)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.editor)   # index 0：编辑
+        self.stack.addWidget(self.preview)  # index 1：预览
         top = QHBoxLayout()
-        top.setSpacing(8)
-        for w in (self.search, b_week, b_month):
-            top.addWidget(w)
-        top.addStretch()
+        top.setSpacing(6)
+        top.addWidget(self.search, 1)
         left = QVBoxLayout()
         left.setSpacing(8)
         left.addLayout(top)
+        left.addWidget(b_review)
         left.addWidget(self.files, 1)
+        left.addWidget(b_open)
+        left.addWidget(b_del_note)
         right = QHBoxLayout()
         right.setSpacing(8)
-        for w in (QLabel("日期"), self.date, b_new, b_save, b_open):
+        for w in (QLabel("日期"), self.date, b_new, b_save):
             right.addWidget(w)
+        right.addWidget(self.toggle)
         right.addStretch()
         right.addWidget(self.hint)
         editor_box = QVBoxLayout()
         editor_box.setSpacing(8)
         editor_box.addLayout(right)
-        editor_box.addWidget(self.editor, 1)
+        editor_box.addWidget(self.stack, 1)
         holder = QWidget()
         holder.setLayout(editor_box)
         split = QSplitter(Qt.Horizontal)
@@ -464,8 +602,8 @@ class NoteTab(QWidget):
         left_w.setLayout(left)
         split.addWidget(left_w)
         split.addWidget(holder)
-        split.setStretchFactor(0, 1)
-        split.setStretchFactor(1, 3)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.addWidget(split, 1)
@@ -475,16 +613,23 @@ class NoteTab(QWidget):
         b_new.clicked.connect(self.new_note)
         b_save.clicked.connect(self.save)
         b_open.clicked.connect(lambda: os.startfile(J.notes_dir()))
-        b_week.clicked.connect(lambda: self.make_review("周"))
-        b_month.clicked.connect(lambda: self.make_review("月"))
+        b_del_note.clicked.connect(self.delete_note)
+        self.files.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.files.customContextMenuRequested.connect(self.note_context_menu)
+        self.editor.textChanged.connect(self.update_preview)
+        self.toggle.clicked.connect(self.toggle_mode)
         self.paint_list()
 
     def paint_list(self):
         self.files.blockSignals(True)
         self.files.clear()
         for path, snippet in J.search(self.search.text()):
-            self.files.addItem("%s  %s" % (os.path.basename(path)[:-3], snippet))
-            self.files.item(self.files.count() - 1).setData(Qt.UserRole, path)
+            # 只显示文件名，内容片段放到 tooltip，避免列表项过长
+            name = os.path.basename(path)[:-3]
+            self.files.addItem(name)
+            item = self.files.item(self.files.count() - 1)
+            item.setData(Qt.UserRole, path)
+            item.setToolTip(snippet if self.search.text().strip() else path)
         self.files.blockSignals(False)
 
     def open_row(self, row):
@@ -495,6 +640,23 @@ class NoteTab(QWidget):
         self.current = path
         self.editor.setPlainText(J.read(path))
         self.hint.setText("")
+        self.update_preview()
+
+    def update_preview(self):
+        html = md_to_html(self.editor.toPlainText())
+        # 把相对图片路径换成绝对路径，预览才能显示
+        html = html.replace('src="images/', 'src="%s' % J.images_dir().replace("\\", "/") + "/")
+        self.preview.setHtml("<style>%s</style><body>%s</body>" % (CSS_PREVIEW, html))
+
+    def toggle_mode(self, checked):
+        if checked:
+            self.update_preview()
+            self.stack.setCurrentIndex(1)
+            self.toggle.setText("编辑")
+        else:
+            self.stack.setCurrentIndex(0)
+            self.toggle.setText("预览")
+        self.editor.setFocus()
 
     def open_day(self, day):
         self.date.blockSignals(True)
@@ -508,6 +670,32 @@ class NoteTab(QWidget):
         self.current = path
         self.hint.setText("已保存 %s" % os.path.basename(path))
         self.paint_list()
+
+    def note_context_menu(self, pos):
+        item = self.files.itemAt(pos)
+        if not item:
+            return
+        menu = QMenu(self)
+        act_del = menu.addAction("删除笔记")
+        act_del.triggered.connect(lambda: self.delete_note(item.data(Qt.UserRole)))
+        menu.exec(self.files.viewport().mapToGlobal(pos))
+
+    def delete_note(self, path=None):
+        path = path or (self.files.currentItem().data(Qt.UserRole) if self.files.currentItem() else None)
+        if not path:
+            QMessageBox.warning(self, "提示", "请先在左侧选择要删除的笔记")
+            return
+        name = os.path.basename(path)
+        if QMessageBox.question(self, "删除笔记", "确定删除「%s」吗？此操作不可恢复。" % name) != QMessageBox.Yes:
+            return
+        if J.delete(path):
+            if self.current == path:
+                self.current = None
+                self.editor.clear()
+            self.hint.setText("已删除 %s" % name)
+            self.paint_list()
+        else:
+            QMessageBox.warning(self, "删除失败", "无法删除 %s" % name)
 
     def make_review(self, kind):
         path, n = J.period_review(kind)

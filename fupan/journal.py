@@ -53,6 +53,15 @@ def write(path, text):
         f.write(text)
 
 
+def delete(path):
+    """删除笔记文件。返回是否成功。"""
+    try:
+        os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
 def tags(text):
     return sorted(set(TAG.findall(text)))
 
