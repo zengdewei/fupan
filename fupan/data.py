@@ -8,6 +8,9 @@ import urllib.request
 
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
 
+# 东方财富接口 token（涨跌停池、涨跌幅分布等 push2ex 接口用）
+UT = "7eea3edcaed734bea9cbfc24409ed989"
+
 # 各板块对应的分类指数（交易所计算偏离值所用）
 INDEX = {
     "sz": ("399107", "深证A指"),
@@ -141,6 +144,57 @@ def _kline_tencent(code, market, lmt):
             turnover = 0.0
         out.append((day, close, turnover))
     return out
+
+
+def market_breadth():
+    """全市场涨跌家数与成交额。返回 (up, down, flat, amount元)。
+
+    首选东方财富 ulist.np（一次取回）；被限流时降级为：
+    涨跌家数用 push2ex 的涨跌幅分布聚合，成交额用腾讯指数接口相加。
+    """
+    url = "https://push2.eastmoney.com/api/qt/ulist.np/get?secids=1.000001,0.399001&fields=f12,f6,f104,f105,f106"
+    try:
+        diff = json.loads(_get(url)).get("data", {}).get("diff") or []
+        if isinstance(diff, dict):
+            diff = list(diff.values())
+        if diff and all(isinstance(x.get(k), (int, float)) for x in diff for k in ("f104", "f105", "f106")):
+            up = sum(x["f104"] for x in diff)
+            down = sum(x["f105"] for x in diff)
+            flat = sum(x["f106"] for x in diff)
+            amount = sum(x.get("f6") or 0 for x in diff)
+            return up, down, flat, amount
+    except (ConnectionError, urllib.error.URLError, OSError, ValueError, KeyError):
+        pass
+    return _breadth_fallback()
+
+
+def _breadth_fallback():
+    """降级：涨跌家数来自 push2ex 涨跌幅分布，成交额来自腾讯指数。"""
+    # 涨跌家数：getTopicZDFenBu 的 fenbu 分布聚合
+    fenbu_url = "https://push2ex.eastmoney.com/getTopicZDFenBu?ut=%s&dpt=wz.ztzt" % UT
+    data = json.loads(_get(fenbu_url)).get("data") or {}
+    up = down = flat = 0
+    for item in data.get("fenbu") or []:
+        for k, v in item.items():
+            k = int(k)
+            if k > 0:
+                up += v
+            elif k < 0:
+                down += v
+            else:
+                flat += v
+    # 成交额：腾讯上证指数 + 深证成指，字段 37 为成交额（万元）
+    amount = 0.0
+    txt = _get_tencent("https://qt.gtimg.cn/q=sh000001,sz399001", gbk=True)
+    for line in txt.split(";"):
+        if "~" not in line:
+            continue
+        fields = line.split("~")
+        try:
+            amount += float(fields[37]) * 10000.0  # 万元 -> 元
+        except (IndexError, ValueError):
+            continue
+    return up, down, flat, amount
 
 
 def market_of(code):

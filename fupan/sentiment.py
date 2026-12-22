@@ -34,20 +34,10 @@ def _pool(kind, day):
 def fetch():
     """抓取当前（最近一个交易日）的市场快照并入库，返回 day。
 
-    涨跌家数和成交额一次请求取回：上证指数、深证成指两个指数各自带有
-    f104 上涨家数 / f105 下跌家数 / f106 平盘家数 / f6 成交额，相加即全市场。
-    （不用 clist 行情列表接口：那个接口要分 55 页以上串行翻页，又慢又容易被对方直接断开连接。）
+    涨跌家数与成交额通过 data.market_breadth() 获取（内部含东方财富被限流时的降级逻辑）；
+    涨停/跌停/炸板池仍走 push2ex。
     """
-    url = "https://push2.eastmoney.com/api/qt/ulist.np/get?secids=1.000001,0.399001&fields=f12,f6,f104,f105,f106"
-    diff = json.loads(D._get(url)).get("data", {}).get("diff") or []
-    if isinstance(diff, dict):  # 个别情况下接口按 {序号: 行} 返回
-        diff = list(diff.values())
-    if not diff or not all(isinstance(x.get(k), (int, float)) for x in diff for k in ("f104", "f105", "f106")):
-        raise ValueError("没有取到涨跌家数，东方财富接口可能已调整")
-    up = sum(x["f104"] for x in diff)
-    down = sum(x["f105"] for x in diff)
-    flat = sum(x["f106"] for x in diff)
-    amount = sum(x.get("f6") or 0 for x in diff)
+    up, down, flat, amount = D.market_breadth()
 
     today = dt.date.today().strftime("%Y%m%d")
     zt, qdate = _pool("ZT", today)
