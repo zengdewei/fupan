@@ -1,6 +1,7 @@
 """复盘助手 · 第二版。启动：python app.py"""
 import calendar
 import datetime as dt
+import hashlib
 import json
 import os
 import sys
@@ -8,9 +9,9 @@ import sys
 from PySide6.QtCore import QDate, QThread, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QApplication, QDateEdit, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
-    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
-    QTabWidget, QVBoxLayout, QWidget)
+    QApplication, QDateEdit, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
+    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 import data as D
 import journal as J
@@ -30,6 +31,107 @@ def load_style():
             return f.read()
     except OSError:
         return ""
+
+
+# ---------- 启动密码 ----------
+
+def _password_path():
+    return os.path.join(D.base_dir(), "data", "password.json")
+
+
+def _hash(pw):
+    return hashlib.sha256(("fupan::" + pw).encode("utf-8")).hexdigest()
+
+
+def password_exists():
+    return os.path.exists(_password_path())
+
+
+def set_password(pw):
+    os.makedirs(os.path.dirname(_password_path()), exist_ok=True)
+    with open(_password_path(), "w", encoding="utf-8") as f:
+        json.dump({"hash": _hash(pw)}, f)
+
+
+def check_password(pw):
+    try:
+        with open(_password_path(), encoding="utf-8") as f:
+            return json.load(f).get("hash") == _hash(pw)
+    except (OSError, ValueError):
+        return False
+
+
+class PasswordDialog(QDialog):
+    """启动密码：首次设置，之后验证。返回是否通过验证。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(APP_NAME + " · 启动密码")
+        self.setModal(True)
+        self.setFixedWidth(320)
+        first = not password_exists()
+        title = QLabel("首次使用，请设置启动密码" if first else "请输入启动密码")
+        title.setObjectName("pageTitle")
+        self.hint = QLabel("设置后每次启动都需输入。密码仅本地保存，忘记无法找回。"
+                           if first else "")
+        self.hint.setObjectName("muted")
+        self.hint.setWordWrap(True)
+        self.pw1 = QLineEdit()
+        self.pw1.setEchoMode(QLineEdit.Password)
+        self.pw1.setPlaceholderText("输入密码（至少 4 位）" if first else "输入密码")
+        self.pw2 = QLineEdit()
+        self.pw2.setEchoMode(QLineEdit.Password)
+        self.pw2.setPlaceholderText("再次输入确认")
+        self.ok = QPushButton("设置并进入" if first else "进入")
+        self.ok.setObjectName("primary")
+        self.ok.setDefault(True)
+        self.cancel = QPushButton("退出")
+        form = QFormLayout()
+        form.addRow("密码", self.pw1)
+        if first:
+            form.addRow("确认密码", self.pw2)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(self.cancel)
+        btns.addWidget(self.ok)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 20, 20, 20)
+        lay.setSpacing(12)
+        lay.addWidget(title)
+        if self.hint.text():
+            lay.addWidget(self.hint)
+        lay.addLayout(form)
+        lay.addLayout(btns)
+        self.ok.clicked.connect(self._try)
+        self.cancel.clicked.connect(self.reject)
+        self.pw1.returnPressed.connect(self._try)
+        if first:
+            self.pw2.returnPressed.connect(self._try)
+        else:
+            self.pw2.setVisible(False)
+        self._first = first
+
+    def _try(self):
+        pw = self.pw1.text()
+        if self._first:
+            if len(pw) < 4:
+                QMessageBox.warning(self, "提示", "密码至少 4 位")
+                return
+            if pw != self.pw2.text():
+                QMessageBox.warning(self, "提示", "两次输入不一致，请重新输入")
+                self.pw1.clear()
+                self.pw2.clear()
+                self.pw1.setFocus()
+                return
+            set_password(pw)
+            self.accept()
+        else:
+            if check_password(pw):
+                self.accept()
+            else:
+                QMessageBox.warning(self, "密码错误", "密码不正确，请重试")
+                self.pw1.clear()
+                self.pw1.setFocus()
 
 
 def pct(x):
@@ -67,14 +169,24 @@ class Worker(QThread):
             self.fail.emit(str(e))
 
 
-def fetch_alerts(items, holidays):
+def fetch_alerts(items, holidays, only_code=None):
+    """刷新自选股异动。only_code 指定时只强制刷新该只股票（其余读缓存）。"""
     idx_cache, results = {}, []
     for it in items:
         code = it["code"]
         icode, _ = D.index_for(code)
         if icode not in idx_cache:
+            # 指数行情也走缓存（收盘后不变）
             idx_cache[icode] = D.kline(icode, D.market_of(icode), 90)
-        results.append(R.analyze(code, it["name"], D.kline(code, D.market_of(code), 90), idx_cache[icode], holidays))
+        if only_code and code != only_code:
+            # 未指定的股票：用缓存（若已缓存则不再请求）
+            D.force_refresh = False
+            rows = D.kline(code, D.market_of(code), 90)
+        else:
+            D.force_refresh = True
+            rows = D.kline(code, D.market_of(code), 90)
+            D.force_refresh = False
+        results.append(R.analyze(code, it["name"], rows, idx_cache[icode], holidays))
     return results
 
 
@@ -117,14 +229,17 @@ class AlertTab(QWidget):
         self.items = load_watch()
         self.results = []
         self.thread = None
+        self._last_only = None
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("输入 6 位代码后回车添加")
         self.edit.setFixedWidth(190)
-        b_add, b_del, b_ref = QPushButton("添加"), QPushButton("移除选中"), QPushButton("刷新行情")
+        b_add, b_del, b_ref, b_one = (QPushButton("添加"), QPushButton("移除选中"),
+                                      QPushButton("刷新行情"), QPushButton("更新选中"))
         b_ref.setObjectName("primary")
+        b_one.setToolTip("只重新拉取当前选中股票的行情，其余读缓存")
         bar = QHBoxLayout()
         bar.setSpacing(8)
-        for w in (QLabel("自选股"), self.edit, b_add, b_del):
+        for w in (QLabel("自选股"), self.edit, b_add, b_del, b_one):
             bar.addWidget(w)
         bar.addStretch()
         bar.addWidget(b_ref)
@@ -133,7 +248,15 @@ class AlertTab(QWidget):
         self.status.setWordWrap(True)
         self.summary = mk_table(["代码", "名称", "现价", "今日偏离", "3日累计", "10日累计", "30日累计",
                                  "近10日异动", "换手率", "状态"])
-        self.summary.setColumnWidth(5, 80)
+        # 让内容多的列自适应加宽，短列保持紧凑；用户仍可拖动表头手动调整
+        header = self.summary.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        widths = {0: 72, 1: 80, 2: 68, 3: 88, 4: 96, 5: 96, 6: 96, 7: 150, 8: 150, 9: 120}
+        for col, w in widths.items():
+            self.summary.setColumnWidth(col, w)
+        header.setSectionResizeMode(7, QHeaderView.Stretch)
+        header.setSectionResizeMode(8, QHeaderView.Stretch)
         self.detail = mk_table(["规则", "当前累计"] + ["T+%d" % i for i in range(1, 11)])
         self.detail.setMinimumHeight(170)
         split = QSplitter(Qt.Vertical)
@@ -152,6 +275,9 @@ class AlertTab(QWidget):
         b_add.clicked.connect(self.add)
         b_del.clicked.connect(self.remove)
         b_ref.clicked.connect(self.refresh)
+        b_one.clicked.connect(self.refresh_one)
+        self.summary.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.summary.customContextMenuRequested.connect(self.context_menu)
         self.summary.selectionModel().currentRowChanged.connect(lambda i: self.show_detail(i.row()))
         self.paint_summary()
 
@@ -180,14 +306,38 @@ class AlertTab(QWidget):
             self.results = []
             self.paint_summary()
 
-    def refresh(self):
+    def refresh(self, only_code=None):
         if not self.items or self.thread:
             return
-        self.status.setText("正在刷新…")
-        self.thread = Worker(lambda: fetch_alerts(self.items, D.load_holidays()))
+        self._last_only = only_code
+        if only_code:
+            self.status.setText("正在更新 %s …" % only_code)
+        else:
+            self.status.setText("正在刷新…")
+        self.thread = Worker(lambda: fetch_alerts(self.items, D.load_holidays(), only_code))
         self.thread.done.connect(self.on_done)
         self.thread.fail.connect(self.on_fail)
         self.thread.start()
+
+    def refresh_one(self):
+        r = self.summary.currentRow()
+        if 0 <= r < len(self.items):
+            self.refresh(self.items[r]["code"])
+
+    def context_menu(self, pos):
+        idx = self.summary.indexAt(pos)
+        if not idx.isValid():
+            return
+        row = idx.row()
+        menu = QMenu(self)
+        act_update = menu.addAction("更新这只股票")
+        act_update.triggered.connect(lambda: self._update_row(row))
+        menu.exec(self.summary.viewport().mapToGlobal(pos))
+
+    def _update_row(self, row):
+        if 0 <= row < len(self.items):
+            self.summary.selectRow(row)
+            self.refresh(self.items[row]["code"])
 
     def on_fail(self, msg):
         self.status.setText("刷新失败：%s" % msg)
@@ -196,8 +346,14 @@ class AlertTab(QWidget):
     def on_done(self, results):
         self.results = results
         self.thread = None
-        self.status.setText("已更新 %d 只，行情截至 %s。触发价假设期间指数与个股平盘、最后一天补足缺口；灰色表示连续涨停也难达到。"
-                            % (len(results), results[0]["day"] if results else "-"))
+        if getattr(self, "_last_only", None):
+            name = next((r["name"] for r in results if r["code"] == self._last_only), self._last_only)
+            self.status.setText("已更新 %s，其余自选股使用缓存（收盘后行情不变，无需重复拉取）。行情截至 %s。"
+                                % (name, results[0]["day"] if results else "-"))
+            self._last_only = None
+        else:
+            self.status.setText("已更新 %d 只，行情截至 %s。触发价假设期间指数与个股平盘、最后一天补足缺口；灰色表示连续涨停也难达到。"
+                                % (len(results), results[0]["day"] if results else "-"))
         self.paint_summary()
         if results:
             self.summary.selectRow(0)
@@ -397,10 +553,12 @@ class MarketTab(QWidget):
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
         self.cal = QTableWidget(6, 7)
+        self.cal.setObjectName("cal")
         self.cal.setHorizontalHeaderLabels(self.HEAD)
         self.cal.verticalHeader().setVisible(False)
         self.cal.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.cal.setSelectionMode(QTableWidget.NoSelection)
+        self.cal.setSelectionMode(QTableWidget.SingleSelection)
+        self.cal.setSelectionBehavior(QTableWidget.SelectItems)
         self.cal.setShowGrid(False)
         self.cal.horizontalHeader().setHighlightSections(False)
         for i in range(7):
@@ -495,14 +653,31 @@ class MarketTab(QWidget):
             if r:
                 item.setToolTip(S.summary(r))
             self.cal.setItem(i // 7, i % 7, item)
+        if self.selected:
+            self._select_cell(self.selected)
 
     def pick(self, row, col):
         n = row * 7 + col - dt.date(self.y, self.m, 1).weekday() + 1
         if 1 <= n <= 31:
             self.show_day("%04d-%02d-%02d" % (self.y, self.m, n))
 
+    def _select_cell(self, day):
+        """把月历里 day 对应的格子设为选中高亮。"""
+        self.cal.clearSelection()
+        try:
+            d = dt.date.fromisoformat(day)
+        except ValueError:
+            return
+        if d.year != self.y or d.month != self.m:
+            return
+        start = dt.date(self.y, self.m, 1).weekday()
+        idx = start + d.day - 1
+        row, col = idx // 7, idx % 7
+        self.cal.setCurrentCell(row, col)
+
     def show_day(self, day):
         self.selected = day
+        self._select_cell(day)
         r = S.get(day)
         if not r:
             self.day_label.setText("%s：没有记录" % day)
@@ -632,6 +807,9 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(load_style())
+    dlg = PasswordDialog()
+    if dlg.exec() != QDialog.Accepted:
+        sys.exit(0)
     win = MainWindow()
     win.show()
     win.alert.refresh()

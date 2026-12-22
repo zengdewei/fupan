@@ -8,6 +8,9 @@ import urllib.request
 
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
 
+# 行情缓存：force_refresh=True 时忽略磁盘缓存（用于「只更新某只股票」）
+force_refresh = False
+
 # 东方财富接口 token（涨跌停池、涨跌幅分布等 push2ex 接口用）
 UT = "7eea3edcaed734bea9cbfc24409ed989"
 
@@ -63,16 +66,60 @@ def index_for(code):
     return INDEX[board(code)]
 
 
+def _klines_cache_path():
+    return os.path.join(base_dir(), "data", "klines.json")
+
+
+def _cache_load_all():
+    try:
+        with open(_klines_cache_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _cache_hit(code):
+    """收盘后（缓存最后交易日早于今天）视为命中，无需重新请求。"""
+    entry = _cache_load_all().get(code)
+    if not entry:
+        return False
+    last = entry.get("day", "")
+    if not last:
+        return False
+    return last < dt.date.today().isoformat()
+
+
+def _cache_load(code):
+    return [tuple(r) for r in _cache_load_all().get(code, {}).get("rows", [])]
+
+
+def _cache_save(code, rows):
+    if not rows:
+        return
+    data = _cache_load_all()
+    data[code] = {"day": rows[-1][0], "rows": [list(r) for r in rows]}
+    os.makedirs(os.path.dirname(_klines_cache_path()), exist_ok=True)
+    with open(_klines_cache_path(), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+
+
 def kline(code, market, lmt=80):
     """返回 [(日期, 收盘价, 换手率%)]，前复权（自动处理除权除息）。
 
     首选东方财富历史行情；若其连接被关闭（IP 被限流），自动降级到腾讯数据源。
     腾讯源无历史换手率，改用「当日成交量 / 流通股本」换算（指数换手率为 0）。
+
+    带磁盘缓存：收盘后（缓存最后交易日早于今天）的行情不再重复请求，直接读缓存；
+    只有「今天」这个仍在变动的交易日才每次拉最新。force=True 强制忽略缓存。
     """
+    if not force_refresh and _cache_hit(code):
+        return _cache_load(code)
     try:
-        return _kline_eastmoney(code, market, lmt)
+        rows = _kline_eastmoney(code, market, lmt)
     except (ConnectionError, urllib.error.URLError, OSError, ValueError):
-        return _kline_tencent(code, market, lmt)
+        rows = _kline_tencent(code, market, lmt)
+    _cache_save(code, rows)
+    return rows
 
 
 def _kline_eastmoney(code, market, lmt):

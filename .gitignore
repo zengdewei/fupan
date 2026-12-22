@@ -17,6 +17,8 @@ fupan/data/*.db-journal
 fupan/data/*.db-wal
 fupan/data/*.db-shm
 fupan/data/settings.json
+fupan/data/klines.json
+fupan/data/password.json
 dist/data/
 *.log
 

@@ -168,6 +168,12 @@ QListWidget::item:selected {
     border-left: 3px solid #2563eb;
 }
 
+/* ---------- 月历选中态 ---------- */
+QTableWidget#cal::item:selected {
+    background: #2563eb;
+    color: #ffffff;
+}
+
 /* ---------- 编辑器 ---------- */
 QPlainTextEdit {
     background: #ffffff;
