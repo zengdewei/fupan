@@ -8,9 +8,9 @@ import sys
 from PySide6.QtCore import QDate, QThread, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QApplication, QDateEdit, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow,
-    QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
-    QVBoxLayout, QWidget)
+    QApplication, QDateEdit, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
+    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+    QTabWidget, QVBoxLayout, QWidget)
 
 import data as D
 import journal as J
@@ -18,8 +18,18 @@ import rules as R
 import sentiment as S
 import trades as T
 
-RED, GREEN, GRAY, AMBER = QColor("#d0021b"), QColor("#1a9c4b"), QColor("#888888"), QColor("#d97706")
+RED, GREEN, GRAY, AMBER = QColor("#d0021b"), QColor("#1a9c4b"), QColor("#9aa1ad"), QColor("#d97706")
 APP_NAME = "复盘助手"
+
+
+def load_style():
+    """加载全局样式表（style.qss）。"""
+    path = os.path.join(D.base_dir(), "style.qss")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
 
 
 def pct(x):
@@ -74,7 +84,11 @@ def mk_table(headers):
     t.verticalHeader().setVisible(False)
     t.setEditTriggers(QTableWidget.NoEditTriggers)
     t.setSelectionBehavior(QTableWidget.SelectRows)
+    t.setSelectionMode(QTableWidget.SingleSelection)
     t.setAlternatingRowColors(True)
+    t.setShowGrid(False)
+    t.horizontalHeader().setHighlightSections(False)
+    t.verticalHeader().setDefaultSectionSize(30)
     for i in range(len(headers)):
         t.horizontalHeader().setSectionResizeMode(i, QHeaderView.Stretch)
     return t
@@ -82,7 +96,7 @@ def mk_table(headers):
 
 def cell(text, color=None, align=Qt.AlignCenter):
     c = QTableWidgetItem(str(text))
-    c.setTextAlignment(align)
+    c.setTextAlignment(align | Qt.AlignVCenter)
     if color:
         c.setForeground(color)
     return c
@@ -105,22 +119,32 @@ class AlertTab(QWidget):
         self.thread = None
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("输入 6 位代码后回车添加")
-        self.edit.setMaximumWidth(200)
+        self.edit.setFixedWidth(190)
         b_add, b_del, b_ref = QPushButton("添加"), QPushButton("移除选中"), QPushButton("刷新行情")
+        b_ref.setObjectName("primary")
         bar = QHBoxLayout()
-        for w in (QLabel("自选股"), self.edit, b_add, b_del, b_ref):
+        bar.setSpacing(8)
+        for w in (QLabel("自选股"), self.edit, b_add, b_del):
             bar.addWidget(w)
         bar.addStretch()
+        bar.addWidget(b_ref)
         self.status = QLabel("添加代码后点“刷新行情”。行情为前复权，已处理除权除息。")
+        self.status.setObjectName("muted")
         self.status.setWordWrap(True)
         self.summary = mk_table(["代码", "名称", "现价", "今日偏离", "3日累计", "10日累计", "30日累计",
                                  "近10日异动", "换手率", "状态"])
+        self.summary.setColumnWidth(5, 80)
         self.detail = mk_table(["规则", "当前累计"] + ["T+%d" % i for i in range(1, 11)])
         self.detail.setMinimumHeight(170)
         split = QSplitter(Qt.Vertical)
+        split.setChildrenCollapsible(False)
         split.addWidget(self.summary)
         split.addWidget(self.detail)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
         lay.addLayout(bar)
         lay.addWidget(self.status)
         lay.addWidget(split, 1)
@@ -244,38 +268,50 @@ class NoteTab(QWidget):
         self.current = None
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索关键词或 #标签")
-        self.search.setMaximumWidth(220)
         self.files = QListWidget()
-        self.files.setMaximumWidth(300)
+        self.files.setMinimumWidth(230)
         b_week, b_month = QPushButton("生成本周复盘"), QPushButton("生成本月复盘")
         self.date = QDateEdit(QDate.currentDate())
         self.date.setCalendarPopup(True)
         self.date.setDisplayFormat("yyyy-MM-dd")
+        self.date.setFixedWidth(120)
         b_new, b_save, b_open = QPushButton("按模板新建当日笔记"), QPushButton("保存"), QPushButton("打开笔记文件夹")
+        b_new.setObjectName("primary")
         self.hint = QLabel("")
+        self.hint.setObjectName("muted")
         self.editor = MdEditor()
         self.editor.setFont(QFont("Consolas", 11))
         top = QHBoxLayout()
+        top.setSpacing(8)
         for w in (self.search, b_week, b_month):
             top.addWidget(w)
         top.addStretch()
         left = QVBoxLayout()
+        left.setSpacing(8)
         left.addLayout(top)
         left.addWidget(self.files, 1)
         right = QHBoxLayout()
-        for w in (QLabel("日期"), self.date, b_new, b_save, b_open, self.hint):
+        right.setSpacing(8)
+        for w in (QLabel("日期"), self.date, b_new, b_save, b_open):
             right.addWidget(w)
+        right.addStretch()
+        right.addWidget(self.hint)
         editor_box = QVBoxLayout()
+        editor_box.setSpacing(8)
         editor_box.addLayout(right)
         editor_box.addWidget(self.editor, 1)
         holder = QWidget()
         holder.setLayout(editor_box)
         split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
         left_w = QWidget()
         left_w.setLayout(left)
         split.addWidget(left_w)
         split.addWidget(holder)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 3)
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
         lay.addWidget(split, 1)
         self.search.textChanged.connect(lambda _: self.paint_list())
         self.files.currentRowChanged.connect(self.open_row)
@@ -354,24 +390,33 @@ class MarketTab(QWidget):
         today = dt.date.today()
         self.y, self.m = today.year, today.month
         self.month_label = QLabel()
+        self.month_label.setObjectName("pageTitle")
         b_prev, b_next, b_ref = QPushButton("上月"), QPushButton("下月"), QPushButton("刷新今日数据")
+        b_ref.setObjectName("primary")
         self.status = QLabel("每个交易日收盘后点一次“刷新今日数据”，当天的数据才会存下来。")
+        self.status.setObjectName("muted")
         self.status.setWordWrap(True)
         self.cal = QTableWidget(6, 7)
         self.cal.setHorizontalHeaderLabels(self.HEAD)
         self.cal.verticalHeader().setVisible(False)
         self.cal.setEditTriggers(QTableWidget.NoEditTriggers)
         self.cal.setSelectionMode(QTableWidget.NoSelection)
+        self.cal.setShowGrid(False)
+        self.cal.horizontalHeader().setHighlightSections(False)
         for i in range(7):
             self.cal.horizontalHeader().setSectionResizeMode(i, QHeaderView.Stretch)
         for i in range(6):
             self.cal.setRowHeight(i, 62)
         self.day_label = QLabel("点击月历中的日期查看明细")
+        self.day_label.setObjectName("pageTitle")
         self.day_summary = QLabel("")
         self.day_summary.setWordWrap(True)
+        self.day_summary.setStyleSheet("color:#374151;")
         self.pool = mk_table(["代码", "名称", "连板数", "首次封板", "炸板次数", "行业"])
         b_note = QPushButton("打开当日笔记")
+        b_note.setObjectName("primary")
         right = QVBoxLayout()
+        right.setSpacing(8)
         right.addWidget(self.day_label)
         right.addWidget(self.day_summary)
         right.addWidget(self.pool, 1)
@@ -379,13 +424,22 @@ class MarketTab(QWidget):
         right_w = QWidget()
         right_w.setLayout(right)
         split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
         split.addWidget(self.cal)
         split.addWidget(right_w)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 4)
         bar = QHBoxLayout()
-        for w in (b_prev, self.month_label, b_next, b_ref):
-            bar.addWidget(w)
+        bar.setSpacing(8)
+        bar.addWidget(b_prev)
+        bar.addWidget(self.month_label)
+        bar.addWidget(b_next)
+        bar.addSpacing(16)
+        bar.addWidget(b_ref)
         bar.addStretch()
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
         lay.addLayout(bar)
         lay.addWidget(self.status)
         lay.addWidget(split, 1)
@@ -473,17 +527,29 @@ class TradeTab(QWidget):
     def __init__(self):
         super().__init__()
         b_imp, b_clear = QPushButton("导入交割单"), QPushButton("清空")
+        b_imp.setObjectName("primary")
+        b_clear.setObjectName("danger")
         self.stat = QLabel("")
+        self.stat.setObjectName("statBar")
+        self.stat.setWordWrap(True)
         self.table = mk_table(["日期", "代码", "名称", "方向", "数量", "价格", "金额", "费用"])
         self.rounds = mk_table(["卖出日期", "代码", "名称", "数量", "盈亏"])
         split = QSplitter(Qt.Vertical)
+        split.setChildrenCollapsible(False)
         split.addWidget(self.table)
         split.addWidget(self.rounds)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
         bar = QHBoxLayout()
-        for w in (b_imp, b_clear, QLabel("支持券商导出的 CSV / 文本交割单")):
-            bar.addWidget(w)
+        bar.setSpacing(8)
+        bar.addWidget(b_imp)
+        bar.addWidget(b_clear)
+        bar.addSpacing(12)
+        bar.addWidget(QLabel("支持券商导出的 CSV / 文本交割单"))
         bar.addStretch()
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
         lay.addLayout(bar)
         lay.addWidget(self.stat)
         lay.addWidget(split, 1)
@@ -536,14 +602,20 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.resize(1240, 800)
+        self.resize(1280, 820)
+        self.setMinimumSize(960, 640)
         self.alert = AlertTab()
         self.market = MarketTab(self.open_note)
         self.notes = NoteTab(lambda: self.alert.results, T.all_trades, S.get)
         self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
         for w, t in ((self.alert, "异动触发线"), (self.market, "市场情绪"), (self.notes, "每日笔记"), (TradeTab(), "交易记录")):
             self.tabs.addTab(w, t)
-        self.setCentralWidget(self.tabs)
+        holder = QWidget()
+        hlay = QVBoxLayout(holder)
+        hlay.setContentsMargins(8, 8, 8, 8)
+        hlay.addWidget(self.tabs)
+        self.setCentralWidget(holder)
 
     def open_note(self, day):
         self.notes.open_day(day)
@@ -558,6 +630,8 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(load_style())
     win = MainWindow()
     win.show()
     win.alert.refresh()
