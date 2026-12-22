@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller 打包产物（dist/复盘助手.exe 等）
+build/
+dist/
+*.spec
+
+# 本地运行时数据与个人复盘资料（本地保留，不入库）
+fupan/data/notes/
+fupan/data/*.db
+fupan/data/*.db-journal
+fupan/data/*.db-wal
+fupan/data/*.db-shm
+fupan/data/settings.json
+dist/data/
+*.log
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

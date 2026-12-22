@@ -1,0 +1,569 @@
+"""复盘助手 · 第二版。启动：python app.py"""
+import calendar
+import datetime as dt
+import json
+import os
+import sys
+
+from PySide6.QtCore import QDate, QThread, Qt, Signal
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QApplication, QDateEdit, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow,
+    QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
+    QVBoxLayout, QWidget)
+
+import data as D
+import journal as J
+import rules as R
+import sentiment as S
+import trades as T
+
+RED, GREEN, GRAY, AMBER = QColor("#d0021b"), QColor("#1a9c4b"), QColor("#888888"), QColor("#d97706")
+APP_NAME = "复盘助手"
+
+
+def pct(x):
+    return "%+.2f%%" % (x * 100)
+
+
+def load_watch():
+    p = os.path.join(D.base_dir(), "data", "watchlist.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except OSError:
+        return []
+
+
+def save_watch(items):
+    p = os.path.join(D.base_dir(), "data", "watchlist.json")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False, indent=2)
+
+
+class Worker(QThread):
+    done = Signal(object)
+    fail = Signal(str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            self.done.emit(self.fn())
+        except Exception as e:  # noqa
+            self.fail.emit(str(e))
+
+
+def fetch_alerts(items, holidays):
+    idx_cache, results = {}, []
+    for it in items:
+        code = it["code"]
+        icode, _ = D.index_for(code)
+        if icode not in idx_cache:
+            idx_cache[icode] = D.kline(icode, D.market_of(icode), 90)
+        results.append(R.analyze(code, it["name"], D.kline(code, D.market_of(code), 90), idx_cache[icode], holidays))
+    return results
+
+
+def mk_table(headers):
+    t = QTableWidget(0, len(headers))
+    t.setHorizontalHeaderLabels(headers)
+    t.verticalHeader().setVisible(False)
+    t.setEditTriggers(QTableWidget.NoEditTriggers)
+    t.setSelectionBehavior(QTableWidget.SelectRows)
+    t.setAlternatingRowColors(True)
+    for i in range(len(headers)):
+        t.horizontalHeader().setSectionResizeMode(i, QHeaderView.Stretch)
+    return t
+
+
+def cell(text, color=None, align=Qt.AlignCenter):
+    c = QTableWidgetItem(str(text))
+    c.setTextAlignment(align)
+    if color:
+        c.setForeground(color)
+    return c
+
+
+def state_text(res):
+    if res["triggered"]:
+        return "已触发：" + "、".join(res["triggered"]), RED
+    near = [x["label"] for x in res["rules"] if x["state"] == "接近"]
+    return ("接近 " + " ".join(near) if near else "正常"), AMBER if near else GREEN
+
+
+class AlertTab(QWidget):
+    """异动触发线：自选股汇总 + 单只股票未来 10 个交易日触发价。"""
+
+    def __init__(self):
+        super().__init__()
+        self.items = load_watch()
+        self.results = []
+        self.thread = None
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText("输入 6 位代码后回车添加")
+        self.edit.setMaximumWidth(200)
+        b_add, b_del, b_ref = QPushButton("添加"), QPushButton("移除选中"), QPushButton("刷新行情")
+        bar = QHBoxLayout()
+        for w in (QLabel("自选股"), self.edit, b_add, b_del, b_ref):
+            bar.addWidget(w)
+        bar.addStretch()
+        self.status = QLabel("添加代码后点“刷新行情”。行情为前复权，已处理除权除息。")
+        self.status.setWordWrap(True)
+        self.summary = mk_table(["代码", "名称", "现价", "今日偏离", "3日累计", "10日累计", "30日累计",
+                                 "近10日异动", "换手率", "状态"])
+        self.detail = mk_table(["规则", "当前累计"] + ["T+%d" % i for i in range(1, 11)])
+        self.detail.setMinimumHeight(170)
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(self.summary)
+        split.addWidget(self.detail)
+        lay = QVBoxLayout(self)
+        lay.addLayout(bar)
+        lay.addWidget(self.status)
+        lay.addWidget(split, 1)
+        self.edit.returnPressed.connect(self.add)
+        b_add.clicked.connect(self.add)
+        b_del.clicked.connect(self.remove)
+        b_ref.clicked.connect(self.refresh)
+        self.summary.selectionModel().currentRowChanged.connect(lambda i: self.show_detail(i.row()))
+        self.paint_summary()
+
+    def add(self):
+        code = self.edit.text().strip()
+        if not (len(code) == 6 and code.isdigit()):
+            QMessageBox.warning(self, "提示", "请输入 6 位股票代码")
+            return
+        if any(i["code"] == code for i in self.items):
+            return
+        try:
+            name = D.stock_name(code)
+        except Exception as e:  # noqa
+            QMessageBox.warning(self, "添加失败", str(e))
+            return
+        self.items.append({"code": code, "name": name})
+        save_watch(self.items)
+        self.edit.clear()
+        self.refresh()
+
+    def remove(self):
+        r = self.summary.currentRow()
+        if 0 <= r < len(self.items):
+            self.items.pop(r)
+            save_watch(self.items)
+            self.results = []
+            self.paint_summary()
+
+    def refresh(self):
+        if not self.items or self.thread:
+            return
+        self.status.setText("正在刷新…")
+        self.thread = Worker(lambda: fetch_alerts(self.items, D.load_holidays()))
+        self.thread.done.connect(self.on_done)
+        self.thread.fail.connect(self.on_fail)
+        self.thread.start()
+
+    def on_fail(self, msg):
+        self.status.setText("刷新失败：%s" % msg)
+        self.thread = None
+
+    def on_done(self, results):
+        self.results = results
+        self.thread = None
+        self.status.setText("已更新 %d 只，行情截至 %s。触发价假设期间指数与个股平盘、最后一天补足缺口；灰色表示连续涨停也难达到。"
+                            % (len(results), results[0]["day"] if results else "-"))
+        self.paint_summary()
+        if results:
+            self.summary.selectRow(0)
+
+    def paint_summary(self):
+        self.summary.setRowCount(0)
+        for it in self.items:
+            res = next((r for r in self.results if r["code"] == it["code"]), None)
+            r = self.summary.rowCount()
+            self.summary.insertRow(r)
+            self.summary.setItem(r, 0, cell(it["code"]))
+            self.summary.setItem(r, 1, cell(it["name"], align=Qt.AlignLeft | Qt.AlignVCenter))
+            if not res:
+                for c in range(2, 10):
+                    self.summary.setItem(r, c, cell("—", GRAY))
+                continue
+            dev = res["today_dev"]
+            self.summary.setItem(r, 2, cell("%.2f" % res["price"]))
+            self.summary.setItem(r, 3, cell(pct(dev), RED if dev >= 0 else GREEN))
+            for i, rule in enumerate(res["rules"]):
+                cur = rule["cur"]
+                self.summary.setItem(r, 4 + i, cell("%s / %d%%" % (pct(cur), rule["th"] * 100), RED if cur >= 0 else GREEN))
+            abn = res["abn"]
+            self.summary.setItem(r, 7, cell("向上 %d / 向下 %d（需 %d）" % (abn["up"], abn["down"], abn["need"])))
+            to = res["turnover"]
+            ratio = "%.0f倍" % to["ratio"] if to["ratio"] < 1e6 else "极高"
+            self.summary.setItem(r, 8, cell("%s，3日累计 %.0f%%" % (ratio, to["sum3"]),
+                                           RED if to["flag"] else None))
+            state, color = state_text(res)
+            self.summary.setItem(r, 9, cell(state, color, Qt.AlignLeft | Qt.AlignVCenter))
+
+    def show_detail(self, row):
+        self.detail.setRowCount(0)
+        if not (0 <= row < len(self.results)):
+            return
+        res = self.results[row]
+        for i, (rule, line) in enumerate(zip(res["rules"], res["grid"])):
+            self.detail.insertRow(i)
+            self.detail.setItem(i, 0, cell("%s %s" % (rule["label"], rule["kind"])))
+            self.detail.setItem(i, 1, cell(pct(rule["cur"])))
+            for k, c in enumerate(line):
+                if c["need"] <= 0:
+                    self.detail.setItem(i, 2 + k, cell("已满足", GRAY))
+                    continue
+                item = cell("%.2f\n%s" % (c["price"], pct(c["need"])), None if c["reach"] else GRAY)
+                item.setToolTip("T+%d %s" % (k + 1, D.fmt_day(res["days"][k])))
+                self.detail.setItem(i, 2 + k, item)
+        self.detail.resizeRowsToContents()
+
+
+class MdEditor(QPlainTextEdit):
+    """Markdown 编辑器，支持直接粘贴截图（存为图片文件并插入链接）。"""
+
+    def insertFromMimeData(self, source):
+        if source.hasImage():
+            name = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + ".png"
+            path = os.path.join(J.images_dir(), name)
+            if source.imageData().save(path, "PNG"):
+                self.insertPlainText("\n![](images/%s)\n" % name)
+                return
+        super().insertFromMimeData(source)
+
+
+class NoteTab(QWidget):
+    def __init__(self, get_results, get_trades, get_market):
+        super().__init__()
+        self.get_results, self.get_trades, self.get_market = get_results, get_trades, get_market
+        self.current = None
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索关键词或 #标签")
+        self.search.setMaximumWidth(220)
+        self.files = QListWidget()
+        self.files.setMaximumWidth(300)
+        b_week, b_month = QPushButton("生成本周复盘"), QPushButton("生成本月复盘")
+        self.date = QDateEdit(QDate.currentDate())
+        self.date.setCalendarPopup(True)
+        self.date.setDisplayFormat("yyyy-MM-dd")
+        b_new, b_save, b_open = QPushButton("按模板新建当日笔记"), QPushButton("保存"), QPushButton("打开笔记文件夹")
+        self.hint = QLabel("")
+        self.editor = MdEditor()
+        self.editor.setFont(QFont("Consolas", 11))
+        top = QHBoxLayout()
+        for w in (self.search, b_week, b_month):
+            top.addWidget(w)
+        top.addStretch()
+        left = QVBoxLayout()
+        left.addLayout(top)
+        left.addWidget(self.files, 1)
+        right = QHBoxLayout()
+        for w in (QLabel("日期"), self.date, b_new, b_save, b_open, self.hint):
+            right.addWidget(w)
+        editor_box = QVBoxLayout()
+        editor_box.addLayout(right)
+        editor_box.addWidget(self.editor, 1)
+        holder = QWidget()
+        holder.setLayout(editor_box)
+        split = QSplitter(Qt.Horizontal)
+        left_w = QWidget()
+        left_w.setLayout(left)
+        split.addWidget(left_w)
+        split.addWidget(holder)
+        lay = QVBoxLayout(self)
+        lay.addWidget(split, 1)
+        self.search.textChanged.connect(lambda _: self.paint_list())
+        self.files.currentRowChanged.connect(self.open_row)
+        self.date.dateChanged.connect(self.open_day)
+        b_new.clicked.connect(self.new_note)
+        b_save.clicked.connect(self.save)
+        b_open.clicked.connect(lambda: os.startfile(J.notes_dir()))
+        b_week.clicked.connect(lambda: self.make_review("周"))
+        b_month.clicked.connect(lambda: self.make_review("月"))
+        self.paint_list()
+
+    def paint_list(self):
+        self.files.blockSignals(True)
+        self.files.clear()
+        for path, snippet in J.search(self.search.text()):
+            self.files.addItem("%s  %s" % (os.path.basename(path)[:-3], snippet))
+            self.files.item(self.files.count() - 1).setData(Qt.UserRole, path)
+        self.files.blockSignals(False)
+
+    def open_row(self, row):
+        if 0 <= row < self.files.count():
+            self.load(self.files.item(row).data(Qt.UserRole))
+
+    def load(self, path):
+        self.current = path
+        self.editor.setPlainText(J.read(path))
+        self.hint.setText("")
+
+    def open_day(self, day):
+        self.date.blockSignals(True)
+        self.date.setDate(QDate.fromString(day, "yyyy-MM-dd"))
+        self.date.blockSignals(False)
+        self.load(J.note_path(day))
+
+    def save(self):
+        path = self.current or J.note_path(self.date.date().toString("yyyy-MM-dd"))
+        J.write(path, self.editor.toPlainText())
+        self.current = path
+        self.hint.setText("已保存 %s" % os.path.basename(path))
+        self.paint_list()
+
+    def make_review(self, kind):
+        path, n = J.period_review(kind)
+        self.paint_list()
+        self.load(path)
+        self.hint.setText("已汇总 %d 天的每日笔记" % n)
+
+    def new_note(self):
+        day = self.date.date().toString("yyyy-MM-dd")
+        if J.load(day).strip() and QMessageBox.question(self, "覆盖", "当天已有笔记，覆盖吗？") != QMessageBox.Yes:
+            return
+        watch = ["| 代码 | 名称 | 现价 | 3日累计 | 10日累计 | 30日累计 | 换手率 | 状态 |", "|---|---|---|---|---|---|---|---|"]
+        for res in self.get_results():
+            state, _ = state_text(res)
+            to = res["turnover"]
+            watch.append("| %s | %s | %.2f | %s | %s | %s | %s | %s |" % (
+                res["code"], res["name"], res["price"], pct(res["rules"][0]["cur"]), pct(res["rules"][1]["cur"]),
+                pct(res["rules"][2]["cur"]), "%.0f倍" % to["ratio"] if to["ratio"] < 1e6 else "极高", state))
+        lines = ["- %s %s %s %s股 @%.2f" % (t[1], t[2], t[3], t[4], t[6]) for t in self.get_trades() if t[1] == day]
+        m = self.get_market(day)
+        market = "- 市场数据：%s\n" % S.summary(m) if m else ""
+        self.editor.setPlainText(J.template(day, market, "\n".join(watch), "\n".join(lines)))
+        self.current = J.note_path(day)
+        self.hint.setText("已生成模板，保存后写入 notes 文件夹")
+
+
+class MarketTab(QWidget):
+    """市场情绪：月历 + 当日涨停池。"""
+
+    HEAD = ["一", "二", "三", "四", "五", "六", "日"]
+
+    def __init__(self, open_note):
+        super().__init__()
+        self.open_note = open_note
+        self.thread = None
+        today = dt.date.today()
+        self.y, self.m = today.year, today.month
+        self.month_label = QLabel()
+        b_prev, b_next, b_ref = QPushButton("上月"), QPushButton("下月"), QPushButton("刷新今日数据")
+        self.status = QLabel("每个交易日收盘后点一次“刷新今日数据”，当天的数据才会存下来。")
+        self.status.setWordWrap(True)
+        self.cal = QTableWidget(6, 7)
+        self.cal.setHorizontalHeaderLabels(self.HEAD)
+        self.cal.verticalHeader().setVisible(False)
+        self.cal.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.cal.setSelectionMode(QTableWidget.NoSelection)
+        for i in range(7):
+            self.cal.horizontalHeader().setSectionResizeMode(i, QHeaderView.Stretch)
+        for i in range(6):
+            self.cal.setRowHeight(i, 62)
+        self.day_label = QLabel("点击月历中的日期查看明细")
+        self.day_summary = QLabel("")
+        self.day_summary.setWordWrap(True)
+        self.pool = mk_table(["代码", "名称", "连板数", "首次封板", "炸板次数", "行业"])
+        b_note = QPushButton("打开当日笔记")
+        right = QVBoxLayout()
+        right.addWidget(self.day_label)
+        right.addWidget(self.day_summary)
+        right.addWidget(self.pool, 1)
+        right.addWidget(b_note)
+        right_w = QWidget()
+        right_w.setLayout(right)
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(self.cal)
+        split.addWidget(right_w)
+        bar = QHBoxLayout()
+        for w in (b_prev, self.month_label, b_next, b_ref):
+            bar.addWidget(w)
+        bar.addStretch()
+        lay = QVBoxLayout(self)
+        lay.addLayout(bar)
+        lay.addWidget(self.status)
+        lay.addWidget(split, 1)
+        b_prev.clicked.connect(lambda: self.shift(-1))
+        b_next.clicked.connect(lambda: self.shift(1))
+        b_ref.clicked.connect(self.refresh)
+        self.cal.cellClicked.connect(self.pick)
+        b_note.clicked.connect(self.note)
+        self.selected = None
+        self.paint()
+
+    def shift(self, d):
+        self.y, self.m = (self.y + (self.m - 1 + d) // 12, (self.m - 1 + d) % 12 + 1)
+        self.paint()
+
+    def refresh(self):
+        if self.thread:
+            return
+        self.status.setText("正在获取市场数据…")
+        self.thread = Worker(S.fetch)
+        self.thread.done.connect(self.on_done)
+        self.thread.fail.connect(self.on_fail)
+        self.thread.start()
+
+    def on_fail(self, msg):
+        self.status.setText("获取失败：%s" % msg)
+        self.thread = None
+
+    def on_done(self, day):
+        self.thread = None
+        self.y, self.m = int(day[:4]), int(day[5:7])
+        self.status.setText("已记录 %s 的市场数据。之后每天收盘后点一次“刷新今日数据”即可。" % day)
+        self.selected = day
+        self.paint()
+        self.show_day(day)
+
+    def paint(self):
+        self.month_label.setText("%d 年 %d 月" % (self.y, self.m))
+        data = S.days_in(self.y, self.m)
+        first = dt.date(self.y, self.m, 1)
+        start = first.weekday()
+        count = calendar.monthrange(self.y, self.m)[1]
+        for i in range(42):
+            n = i - start + 1
+            if n < 1 or n > count:
+                self.cal.setItem(i // 7, i % 7, cell(""))
+                continue
+            r = data.get(n)
+            text = "%d" % n
+            if r:
+                text = "%d\n涨停 %d · 炸板 %d · 跌停 %d\n最高 %d 板" % (n, r["zt"], r["zb"], r["dt"], r["max_lbc"])
+            item = cell(text, None if r else GRAY)
+            if r:
+                item.setToolTip(S.summary(r))
+            self.cal.setItem(i // 7, i % 7, item)
+
+    def pick(self, row, col):
+        n = row * 7 + col - dt.date(self.y, self.m, 1).weekday() + 1
+        if 1 <= n <= 31:
+            self.show_day("%04d-%02d-%02d" % (self.y, self.m, n))
+
+    def show_day(self, day):
+        self.selected = day
+        r = S.get(day)
+        if not r:
+            self.day_label.setText("%s：没有记录" % day)
+            self.day_summary.setText("")
+            self.pool.setRowCount(0)
+            return
+        self.day_label.setText("%s %s" % (day, D.fmt_day(day)))
+        self.day_summary.setText(S.summary(r))
+        self.pool.setRowCount(0)
+        for p in sorted(r["pool"], key=lambda x: -x["lbc"]):
+            i = self.pool.rowCount()
+            self.pool.insertRow(i)
+            for j, v in enumerate([p["c"], p["n"], p["lbc"], S.fmt_time(p["fbt"]), p["zbc"], p["hybk"]]):
+                self.pool.setItem(i, j, cell(v))
+
+    def note(self):
+        if self.selected:
+            self.open_note(self.selected)
+
+
+class TradeTab(QWidget):
+    def __init__(self):
+        super().__init__()
+        b_imp, b_clear = QPushButton("导入交割单"), QPushButton("清空")
+        self.stat = QLabel("")
+        self.table = mk_table(["日期", "代码", "名称", "方向", "数量", "价格", "金额", "费用"])
+        self.rounds = mk_table(["卖出日期", "代码", "名称", "数量", "盈亏"])
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(self.table)
+        split.addWidget(self.rounds)
+        bar = QHBoxLayout()
+        for w in (b_imp, b_clear, QLabel("支持券商导出的 CSV / 文本交割单")):
+            bar.addWidget(w)
+        bar.addStretch()
+        lay = QVBoxLayout(self)
+        lay.addLayout(bar)
+        lay.addWidget(self.stat)
+        lay.addWidget(split, 1)
+        b_imp.clicked.connect(self.import_file)
+        b_clear.clicked.connect(self.clear)
+        self.reload()
+
+    def import_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择交割单", "", "交割单 (*.csv *.txt)")
+        if not path:
+            return
+        try:
+            n, err = T.import_file(path)
+        except Exception as e:  # noqa
+            QMessageBox.warning(self, "导入失败", str(e))
+            return
+        if err:
+            QMessageBox.warning(self, "导入失败", err)
+            return
+        self.reload()
+        QMessageBox.information(self, "导入完成", "共导入 %d 笔" % n)
+
+    def clear(self):
+        if QMessageBox.question(self, "清空", "确定删除全部交易记录？") == QMessageBox.Yes:
+            T.delete_all()
+            self.reload()
+
+    def reload(self):
+        trades = T.all_trades()
+        s = T.stats(trades)
+        self.table.setRowCount(0)
+        for i, t in enumerate(trades):
+            self.table.insertRow(i)
+            vals = [t[1], t[2], t[3], t[4], "%g" % t[5], "%.3f" % t[6], "%.2f" % t[7], "%.2f" % (t[8] or 0)]
+            for j, v in enumerate(vals):
+                self.table.setItem(i, j, cell(v))
+        self.rounds.setRowCount(0)
+        for i, (t, pnl) in enumerate(s["rounds"]):
+            self.rounds.insertRow(i)
+            vals = [t[1], t[2], t[3], "%g" % t[5], "%.2f" % pnl]
+            for j, v in enumerate(vals):
+                self.rounds.setItem(i, j, cell(v, RED if (j == 4 and pnl > 0) else GREEN if j == 4 else None))
+        ratio = "%.2f" % s["ratio"] if s["ratio"] != float("inf") else "—"
+        self.stat.setText(
+            "共 %d 笔 ｜ 配对平仓 %d 笔 ｜ 胜率 %.0f%% ｜ 平均盈利 %.0f ｜ 平均亏损 %.0f ｜ 盈亏比 %s ｜ 已实现盈亏 %.0f ｜ 费用 %.0f"
+            % (s["n"], s["closed"], s["win_rate"] * 100, s["avg_win"], s["avg_loss"], ratio, s["pnl"], s["fee"]))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1240, 800)
+        self.alert = AlertTab()
+        self.market = MarketTab(self.open_note)
+        self.notes = NoteTab(lambda: self.alert.results, T.all_trades, S.get)
+        self.tabs = QTabWidget()
+        for w, t in ((self.alert, "异动触发线"), (self.market, "市场情绪"), (self.notes, "每日笔记"), (TradeTab(), "交易记录")):
+            self.tabs.addTab(w, t)
+        self.setCentralWidget(self.tabs)
+
+    def open_note(self, day):
+        self.notes.open_day(day)
+        self.tabs.setCurrentWidget(self.notes)
+
+    def closeEvent(self, e):
+        for t in (self.alert.thread, self.market.thread):
+            if t:
+                t.wait(3000)
+        super().closeEvent(e)
+
+
+def main():
+    app = QApplication(sys.argv)
+    win = MainWindow()
+    win.show()
+    win.alert.refresh()
+    win.market.refresh()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
