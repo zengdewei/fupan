@@ -3,3 +3,6 @@
 # 国内加速：pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/
 
 PySide6>=6.8,<7
+
+# 说明：PDF 预览（QtPdf/QtPdfWidgets）、视频播放（QtMultimedia）均为 PySide6 自带模块，
+# 无需额外依赖。视频编解码依赖系统/发行版的 Qt 多媒体后端（一般已内置）。

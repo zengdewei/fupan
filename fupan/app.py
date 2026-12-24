@@ -2,22 +2,33 @@
 import calendar
 import datetime as dt
 import hashlib
+import hmac
 import json
 import os
 import re
+import shutil
 import sys
 
-from PySide6.QtCore import QDate, QThread, Qt, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtCore import QDate, QDir, QEvent, QFileInfo, QModelIndex, QSortFilterProxyModel, QThread, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QFont, QImageReader, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QDateEdit, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
-    QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
+    QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDoubleSpinBox, QFileDialog, QFileSystemModel,
+    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter,
+    QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QTreeView, QVBoxLayout, QWidget)
+from PySide6.QtPdf import QPdfDocument
+from PySide6.QtPdfWidgets import QPdfView
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtGui import QPixmap
 
 import data as D
+import ai as AI
+import files as F
 import journal as J
 import rules as R
 import sentiment as S
+import settings as ST
 import trades as T
 
 RED, GREEN, GRAY, AMBER = QColor("#d0021b"), QColor("#1a9c4b"), QColor("#9aa1ad"), QColor("#d97706")
@@ -36,12 +47,15 @@ def load_style():
 
 # ---------- 启动密码 ----------
 
+_PBKDF_ROUNDS = 200000
+
+
 def _password_path():
     return os.path.join(D.base_dir(), "data", "password.json")
 
 
-def _hash(pw):
-    return hashlib.sha256(("fupan::" + pw).encode("utf-8")).hexdigest()
+def _digest(pw, salt):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, _PBKDF_ROUNDS).hex()
 
 
 def password_exists():
@@ -49,17 +63,36 @@ def password_exists():
 
 
 def set_password(pw):
+    """保存启动密码（随机盐 + PBKDF2，文件里不存明文）。"""
+    salt = os.urandom(16)
     os.makedirs(os.path.dirname(_password_path()), exist_ok=True)
     with open(_password_path(), "w", encoding="utf-8") as f:
-        json.dump({"hash": _hash(pw)}, f)
+        json.dump({"salt": salt.hex(), "hash": _digest(pw, salt)}, f)
+
+
+def clear_password():
+    """关闭启动密码：删除密码文件。"""
+    try:
+        os.remove(_password_path())
+    except OSError:
+        pass
 
 
 def check_password(pw):
     try:
         with open(_password_path(), encoding="utf-8") as f:
-            return json.load(f).get("hash") == _hash(pw)
+            saved = json.load(f)
     except (OSError, ValueError):
         return False
+    if saved.get("salt"):
+        digest = bytes.fromhex(saved["hash"])
+        return hmac.compare_digest(bytes.fromhex(_digest(pw, bytes.fromhex(saved["salt"]))), digest)
+    # 旧版格式（固定盐 SHA256）：验证通过后自动升级为加盐格式，用户无需重新设置
+    legacy = hashlib.sha256(("fupan::" + pw).encode("utf-8")).hexdigest()
+    if hmac.compare_digest(saved.get("hash", ""), legacy):
+        set_password(pw)
+        return True
+    return False
 
 
 class PasswordDialog(QDialog):
@@ -537,115 +570,645 @@ class MdEditor(QPlainTextEdit):
         super().insertFromMimeData(source)
 
 
-class NoteTab(QWidget):
+class _FileTreeView(QTreeView):
+    """文件树：拦截拖拽 drop，真实移动磁盘文件到目标文件夹。"""
+
+    moved = Signal(str, str)  # (源路径, 目标路径)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+    def dropEvent(self, event):
+        # 取被拖拽的源文件/文件夹路径（来自 QFileSystemModel 的 url）
+        urls = event.mimeData().urls()
+        target_idx = self.indexAt(event.position().toPoint())
+        if not urls or not target_idx.isValid():
+            event.ignore()
+            return
+        target_path = self.model().mapToSource(target_idx) if hasattr(self.model(), 'mapToSource') else target_idx
+        # 通过 proxy 取源 model 的文件路径
+        src_model = self.model()
+        if isinstance(src_model, QSortFilterProxyModel):
+            fs_model = src_model.sourceModel()
+            target_path = fs_model.filePath(src_model.mapToSource(target_idx))
+        else:
+            target_path = self.model().filePath(target_idx)
+        if os.path.isfile(target_path):
+            target_dir = os.path.dirname(target_path)
+        elif os.path.isdir(target_path):
+            target_dir = target_path
+        else:
+            target_dir = os.path.dirname(target_path)
+
+        moved_any = False
+        for url in urls:
+            src = url.toLocalFile()
+            if not src or not os.path.exists(src):
+                continue
+            if os.path.abspath(os.path.dirname(src)) == os.path.abspath(target_dir):
+                continue  # 已在目标目录
+            dst = os.path.join(target_dir, os.path.basename(src))
+            if os.path.abspath(src) == os.path.abspath(dst):
+                continue
+            if os.path.exists(dst):
+                continue  # 同名跳过
+            try:
+                shutil.move(src, dst)
+                moved_any = True
+                self.moved.emit(src, dst)
+            except OSError:
+                continue
+        if moved_any:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
+class _HideDirsProxy(QSortFilterProxyModel):
+    """过滤代理：隐藏内部目录（images 等），并支持按名称搜索。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._search = ""
+
+    def set_search(self, text):
+        self._search = text.strip()
+        self.invalidateFilter()
+
+    def filterAcceptsRow(self, source_row, source_parent):
+        model = self.sourceModel()
+        idx = model.index(source_row, 0, source_parent)
+        name = model.fileName(idx)
+        is_dir = model.isDir(idx)
+        # 隐藏内部目录（images 等）
+        if is_dir and name in F.HIDDEN_DIRS:
+            return False
+        # 搜索：仅当有搜索词时按名称匹配（文件夹始终显示以保留层级）
+        if self._search:
+            if is_dir:
+                return True
+            return self._search.lower() in name.lower()
+        return True
+
+
+class _NameDialog(QDialog):
+    """中文命名对话框：输入名称，确定/取消为中文按钮。"""
+
+    def __init__(self, parent, title, label, default=""):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.setFixedWidth(360)
+        lab = QLabel(label)
+        self.edit = QLineEdit(default)
+        self.edit.selectAll()
+        self.ok = QPushButton("确定")
+        self.ok.setObjectName("primary")
+        self.ok.setDefault(True)
+        self.cancel = QPushButton("取消")
+        form = QVBoxLayout(self)
+        form.setContentsMargins(20, 20, 20, 20)
+        form.setSpacing(14)
+        form.addWidget(lab)
+        form.addWidget(self.edit)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(self.cancel)
+        btns.addWidget(self.ok)
+        form.addLayout(btns)
+        self.ok.clicked.connect(self.accept)
+        self.cancel.clicked.connect(self.reject)
+        self.edit.returnPressed.connect(self.accept)
+
+    def text_value(self):
+        return self.edit.text().strip()
+
+
+class _DateDialog(QDialog):
+    """中文日期选择对话框：选择复盘日期，确定/取消为中文按钮。"""
+
+    def __init__(self, parent, default=QDate.currentDate()):
+        super().__init__(parent)
+        self.setWindowTitle("选择复盘日期")
+        self.setModal(True)
+        self.setFixedWidth(320)
+        lab = QLabel("选择要生成复盘的日期：")
+        self.date = QDateEdit(default)
+        self.date.setCalendarPopup(True)
+        self.date.setDisplayFormat("yyyy-MM-dd")
+        self.ok = QPushButton("确定")
+        self.ok.setObjectName("primary")
+        self.ok.setDefault(True)
+        self.cancel = QPushButton("取消")
+        form = QVBoxLayout(self)
+        form.setContentsMargins(20, 20, 20, 20)
+        form.setSpacing(14)
+        form.addWidget(lab)
+        form.addWidget(self.date)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(self.cancel)
+        btns.addWidget(self.ok)
+        form.addLayout(btns)
+        self.ok.clicked.connect(self.accept)
+        self.cancel.clicked.connect(self.reject)
+
+    def get_date(self):
+        return self.date.date().toString("yyyy-MM-dd")
+
+
+class VideoPlayer(QWidget):
+    """基于 QtMultimedia（LGPL/FFmpeg）的视频播放器：播放/暂停、进度条、时间、音量、倍速、全屏。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio)
+        self.video = QVideoWidget(self)
+        self.player.setVideoOutput(self.video)
+        self._seeking = False
+
+        # 控制栏
+        self.btn_play = QPushButton("▶")
+        self.btn_play.setFixedWidth(40)
+        self.btn_play.setToolTip("播放 / 暂停")
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 0)
+        self.slider.setToolTip("进度（拖动可跳转）")
+        self.lbl_time = QLabel("00:00 / 00:00")
+        self.lbl_time.setObjectName("muted")
+        self.lbl_time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_time.setMinimumWidth(110)
+        self.btn_mute = QPushButton("🔊")
+        self.btn_mute.setFixedWidth(36)
+        self.btn_mute.setToolTip("静音 / 取消静音")
+        self.vol = QSlider(Qt.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setValue(80)
+        self.vol.setFixedWidth(90)
+        self.vol.setToolTip("音量")
+        self.audio.setVolume(0.8)
+        self.cb_speed = QComboBox()
+        self.cb_speed.addItems(["0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x"])
+        self.cb_speed.setCurrentText("1.0x")
+        self.cb_speed.setToolTip("播放倍速")
+        self.btn_full = QPushButton("⛶")
+        self.btn_full.setFixedWidth(40)
+        self.btn_full.setToolTip("全屏（双击画面或按 Esc 退出）")
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(8, 4, 8, 4)
+        bar.setSpacing(8)
+        bar.addWidget(self.btn_play)
+        bar.addWidget(self.slider, 1)
+        bar.addWidget(self.lbl_time)
+        bar.addWidget(self.btn_mute)
+        bar.addWidget(self.vol)
+        bar.addWidget(self.cb_speed)
+        bar.addWidget(self.btn_full)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self.video, 1)
+        lay.addLayout(bar)
+
+        # 信号
+        self.player.positionChanged.connect(self._on_position)
+        self.player.durationChanged.connect(self._on_duration)
+        self.player.playbackStateChanged.connect(self._on_state)
+        self.slider.sliderMoved.connect(self.player.setPosition)
+        self.slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        self.slider.sliderReleased.connect(self._on_slider_release)
+        self.btn_play.clicked.connect(self.toggle_play)
+        self.btn_mute.clicked.connect(self.toggle_mute)
+        self.vol.valueChanged.connect(self._on_volume)
+        self.cb_speed.currentTextChanged.connect(self._on_speed)
+        self.btn_full.clicked.connect(self.toggle_fullscreen)
+        self.video.installEventFilter(self)
+
+    def load(self, path):
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.player.play()
+
+    def stop(self):
+        if self.player.playbackState() != QMediaPlayer.StoppedState:
+            self.player.stop()
+
+    def toggle_play(self):
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def toggle_mute(self):
+        self.audio.setMuted(not self.audio.isMuted())
+        self.btn_mute.setText("🔇" if self.audio.isMuted() else "🔊")
+
+    def toggle_fullscreen(self):
+        self.video.setFullScreen(not self.video.isFullScreen())
+
+    def eventFilter(self, obj, ev):
+        if obj is self.video:
+            if ev.type() == QEvent.KeyPress and ev.key() == Qt.Key_Escape and self.video.isFullScreen():
+                self.video.setFullScreen(False)
+                return True
+            if ev.type() == QEvent.MouseButtonDblClick:
+                self.toggle_fullscreen()
+                return True
+        return super().eventFilter(obj, ev)
+
+    def _on_volume(self, v):
+        self.audio.setVolume(v / 100.0)
+        self.audio.setMuted(False)
+        self.btn_mute.setText("🔊")
+
+    def _on_speed(self, txt):
+        try:
+            self.player.setPlaybackRate(float(txt.rstrip("x")))
+        except ValueError:
+            pass
+
+    def _on_position(self, pos):
+        if not self._seeking:
+            self.slider.setValue(pos)
+        self.lbl_time.setText("%s / %s" % (self._fmt(pos), self._fmt(self.player.duration())))
+
+    def _on_duration(self, dur):
+        self.slider.setRange(0, dur)
+
+    def _on_state(self, state):
+        self.btn_play.setText("⏸" if state == QMediaPlayer.PlayingState else "▶")
+
+    def _on_slider_release(self):
+        self._seeking = False
+        self.player.setPosition(self.slider.value())
+
+    @staticmethod
+    def _fmt(ms):
+        s = max(0, int(ms // 1000))
+        return "%02d:%02d" % (s // 60, s % 60)
+
+
+class AiResultDialog(QDialog):
+    """AI 结果预览：可先修改，确认后应用（写入 / 替换 / 插入），也可以只复制。"""
+
+    def __init__(self, parent, title, hint, text, apply_label):
+        super().__init__(parent)
+        self.setWindowTitle(APP_NAME + " · " + title)
+        self.resize(760, 520)
+        self.setModal(True)
+        head = QLabel(title)
+        head.setObjectName("pageTitle")
+        note = QLabel(hint)
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        self.box = QPlainTextEdit()
+        self.box.setPlainText(text)
+        b_apply = QPushButton(apply_label)
+        b_apply.setObjectName("primary")
+        b_apply.setDefault(True)
+        b_copy = QPushButton("复制")
+        b_close = QPushButton("关闭")
+        btns = QHBoxLayout()
+        btns.addWidget(b_copy)
+        btns.addStretch()
+        btns.addWidget(b_close)
+        btns.addWidget(b_apply)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 18, 18, 18)
+        lay.setSpacing(10)
+        lay.addWidget(head)
+        lay.addWidget(note)
+        lay.addWidget(self.box, 1)
+        lay.addLayout(btns)
+        b_apply.clicked.connect(self.accept)
+        b_close.clicked.connect(self.reject)
+        b_copy.clicked.connect(self._copy)
+
+    def text(self):
+        return self.box.toPlainText()
+
+    def _copy(self):
+        QApplication.clipboard().setText(self.text())
+
+
+def ai_ready(parent, go_settings=None):
+    """已配置大模型返回 True；否则提示并跳转到设置页。"""
+    if ST.is_configured():
+        return True
+    QMessageBox.information(parent, "尚未配置大模型",
+                            "使用 AI 功能前，请先在「设置」页填写大模型的接口地址、密钥和模型。")
+    if go_settings:
+        go_settings()
+    return False
+
+
+class LibraryTab(QWidget):
+    """资料库：左侧文件树（文件夹 + 多类型文件），右侧多格式预览/编辑/播放。"""
+
     def __init__(self, get_results, get_trades, get_market):
         super().__init__()
         self.get_results, self.get_trades, self.get_market = get_results, get_trades, get_market
         self.current = None
+        self.thread = None          # AI 请求线程
+        self._ai_job = None         # 发起请求时记下的文档状态，用于把结果写回原位置
+        self._ai_busy = False
+        self.go_settings = None     # 跳转到设置页的回调，由主窗口设置
+        self.model = QFileSystemModel()
+        self.model.setRootPath(F.library_dir())
+        self.model.setFilter(QDir.AllDirs | QDir.Files | QDir.NoDotAndDotDot)
+
+        # 代理模型：隐藏内部目录（images 等），让文件树只展示用户可见内容
+        self.proxy = _HideDirsProxy(self)
+        self.proxy.setSourceModel(self.model)
+        self.proxy.setRecursiveFilteringEnabled(False)
+
+        self.tree = _FileTreeView()
+        self.tree.setModel(self.proxy)
+        self.tree.setRootIndex(self.proxy.mapFromSource(self.model.index(F.library_dir())))
+        # 只保留「名称」一列，隐藏大小/类型/日期，界面更简洁
+        for c in (1, 2, 3):
+            self.tree.hideColumn(c)
+        self.tree.setHeaderHidden(True)
+        self.tree.setAnimated(True)
+        self.tree.setIndentation(18)
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(0, Qt.AscendingOrder)
+        self.tree.setExpandsOnDoubleClick(True)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.tree_menu)
+        # 支持拖拽移动（文件/文件夹拖到目标文件夹）
+        self.tree.setDragEnabled(True)
+        self.tree.setAcceptDrops(True)
+        self.tree.setDragDropMode(QTreeView.DragDrop)
+        self.tree.setDropIndicatorShown(True)
+        self.tree.setDefaultDropAction(Qt.MoveAction)
+        self.tree.moved.connect(self._on_tree_moved)
+
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索笔记…")
-        self.files = QListWidget()
-        self.files.setFixedWidth(180)
-        # 「生成复盘」合并为下拉菜单（周 / 月）
-        b_review = QPushButton("生成复盘")
+        self.search.setPlaceholderText("搜索文件…")
+        self.search.setClearButtonEnabled(True)
+
+        # 复盘笔记：按模板新建（点击时选择日期）
+        b_new_note = QPushButton("新建复盘笔记")
+        b_new_note.setObjectName("primary")
+
+        left = QVBoxLayout()
+        left.setSpacing(8)
+        left.addWidget(self.search, 0)
+        left.addWidget(b_new_note)
+        left.addWidget(self.tree, 1)
+
+        # ---------- 右侧：多格式预览栈 ----------
+        self.hint = QLabel("")
+        self.hint.setObjectName("muted")
+
+        # 0. Markdown 编辑器
+        self.editor = MdEditor()
+        self.editor.setFont(QFont("Consolas", 11))
+
+        # 1. Markdown 预览（QTextBrowser）
+        self.preview = QTextBrowser()
+        self.preview.setOpenExternalLinks(True)
+
+        # 2. PDF 预览（QPdfView）
+        self.pdf_doc = QPdfDocument()
+        self.pdf_view = QPdfView()
+        self.pdf_view.setDocument(self.pdf_doc)
+
+        # 3. 视频播放（带完整控件）
+        self.video_player = VideoPlayer()
+
+        # 4. 图片
+        self.image = QLabel()
+        self.image.setAlignment(Qt.AlignCenter)
+        self.image.setObjectName("imageView")
+        self.image.setScaledContents(False)
+
+        # 5. 纯文本
+        self.text_view = QPlainTextEdit()
+        self.text_view.setReadOnly(True)
+        self.text_view.setFont(QFont("Consolas", 11))
+
+        # 6. 空占位
+        self.empty = QLabel()
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setObjectName("emptyState")
+        self.empty.setTextFormat(Qt.RichText)
+        self.empty.setText(
+            "<div style='text-align:center;'>"
+            "<div style='font-size:40px;line-height:1;'>&#128193;</div>"
+            "<div style='font-size:17px;font-weight:600;color:#1f2329;margin-top:14px;'>选择左侧文件开始查看</div>"
+            "<div style='font-size:13px;color:#8a919c;margin-top:8px;'>"
+            "支持 PDF · Markdown · 视频 · 图片 · 文本<br>"
+            "点击文件即可预览，双击文件夹展开</div>"
+            "</div>")
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.editor)      # 0 md 编辑
+        self.stack.addWidget(self.preview)     # 1 md 预览
+        self.stack.addWidget(self.pdf_view)    # 2 pdf
+        self.stack.addWidget(self.video_player)       # 3 视频
+        self.stack.addWidget(self.image)       # 4 图片
+        self.stack.addWidget(self.text_view)   # 5 文本
+        self.stack.addWidget(self.empty)       # 6 空
+
+        # 编辑 / 预览切换（仅 Markdown 显示）
+        self.toggle = QPushButton("预览")
+        self.toggle.setCheckable(True)
+        self.b_save = QPushButton("保存")
+        self.b_save.setObjectName("primary")
+        # AI 助手：针对当前打开的 Markdown 笔记
+        self.b_ai = QPushButton("AI 助手")
+        self.ai_menu = QMenu(self)
+        self.ai_menu.addAction("润色（选中内容，未选中则全文）", lambda: self.ai_run("polish"))
+        self.ai_menu.addAction("在光标处续写", lambda: self.ai_run("continue"))
+        self.ai_menu.addAction("总结全文", lambda: self.ai_run("summary"))
+        self.b_ai.setMenu(self.ai_menu)
+        self.b_ai.setToolTip("需要先在「设置」页配置大模型")
+        # 生成复盘（周 / 月）
+        self.b_review = QPushButton("生成复盘")
         self.review_menu = QMenu(self)
         self.review_menu.addAction("生成本周复盘", lambda: self.make_review("周"))
         self.review_menu.addAction("生成本月复盘", lambda: self.make_review("月"))
-        b_review.setMenu(self.review_menu)
-        b_del_note = QPushButton("删除")
-        b_del_note.setObjectName("danger")
-        b_open = QPushButton("打开文件夹")
-        self.date = QDateEdit(QDate.currentDate())
-        self.date.setCalendarPopup(True)
-        self.date.setDisplayFormat("yyyy-MM-dd")
-        self.date.setFixedWidth(118)
-        b_new, b_save = QPushButton("新建当日笔记"), QPushButton("保存")
-        b_new.setObjectName("primary")
-        self.hint = QLabel("")
-        self.hint.setObjectName("muted")
-        self.editor = MdEditor()
-        self.editor.setFont(QFont("Consolas", 11))
-        self.preview = QTextBrowser()
-        self.preview.setOpenExternalLinks(True)
-        # 编辑 / 预览 切换（同一位置只显示一种）
-        self.toggle = QPushButton("预览")
-        self.toggle.setCheckable(True)
-        self.stack = QStackedWidget()
-        self.stack.addWidget(self.editor)   # index 0：编辑
-        self.stack.addWidget(self.preview)  # index 1：预览
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        top.addWidget(self.search, 1)
-        left = QVBoxLayout()
-        left.setSpacing(8)
-        left.addLayout(top)
-        left.addWidget(b_review)
-        left.addWidget(self.files, 1)
-        left.addWidget(b_open)
-        left.addWidget(b_del_note)
+        self.b_review.setMenu(self.review_menu)
+
         right = QHBoxLayout()
         right.setSpacing(8)
-        for w in (QLabel("日期"), self.date, b_new, b_save):
-            right.addWidget(w)
+        right.addWidget(self.b_save)
         right.addWidget(self.toggle)
+        right.addWidget(self.b_ai)
+        right.addWidget(self.b_review)
         right.addStretch()
         right.addWidget(self.hint)
-        editor_box = QVBoxLayout()
-        editor_box.setSpacing(8)
-        editor_box.addLayout(right)
-        editor_box.addWidget(self.stack, 1)
-        holder = QWidget()
-        holder.setLayout(editor_box)
+        right_box = QVBoxLayout()
+        right_box.setSpacing(8)
+        right_box.addLayout(right)
+        right_box.addWidget(self.stack, 1)
+        right_holder = QWidget()
+        right_holder.setLayout(right_box)
+
+        # ---------- 组装分栏 ----------
         split = QSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
+        split.setHandleWidth(6)
         left_w = QWidget()
         left_w.setLayout(left)
         split.addWidget(left_w)
-        split.addWidget(holder)
+        split.addWidget(right_holder)
+        # 初始宽度：左 260px，右侧占剩余空间；拖动分割条实时改变左侧宽度
+        split.setSizes([260, 1000])
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.addWidget(split, 1)
-        self.search.textChanged.connect(lambda _: self.paint_list())
-        self.files.currentRowChanged.connect(self.open_row)
-        self.date.dateChanged.connect(self.open_day)
-        b_new.clicked.connect(self.new_note)
-        b_save.clicked.connect(self.save)
-        b_open.clicked.connect(lambda: os.startfile(J.notes_dir()))
-        b_del_note.clicked.connect(self.delete_note)
-        self.files.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.files.customContextMenuRequested.connect(self.note_context_menu)
-        self.editor.textChanged.connect(self.update_preview)
+
+        # ---------- 信号 ----------
+        self.search.textChanged.connect(self._filter)
+        self.tree.doubleClicked.connect(self._on_activate)
+        self.tree.clicked.connect(self._on_click)
+        b_new_note.clicked.connect(self.new_note)
         self.toggle.clicked.connect(self.toggle_mode)
-        self.paint_list()
+        self.b_save.clicked.connect(self.save)
+        self.editor.textChanged.connect(self.update_preview)
+        self.video_player.player.errorOccurred.connect(lambda *_: self.hint.setText("视频加载失败"))
 
-    def paint_list(self):
-        self.files.blockSignals(True)
-        self.files.clear()
-        for path, snippet in J.search(self.search.text()):
-            # 只显示文件名，内容片段放到 tooltip，避免列表项过长
-            name = os.path.basename(path)[:-3]
-            self.files.addItem(name)
-            item = self.files.item(self.files.count() - 1)
-            item.setData(Qt.UserRole, path)
-            item.setToolTip(snippet if self.search.text().strip() else path)
-        self.files.blockSignals(False)
+        # 默认显示占位
+        self.stack.setCurrentIndex(6)
+        self._current_kind = None
 
-    def open_row(self, row):
-        if 0 <= row < self.files.count():
-            self.load(self.files.item(row).data(Qt.UserRole))
+    # ---------- 左侧：过滤与选择 ----------
+    def _src_index(self, proxy_idx):
+        """把 proxy 索引映射回源 model 索引。"""
+        return self.proxy.mapToSource(proxy_idx)
+
+    def _on_tree_moved(self, src, dst):
+        # 拖拽移动后：更新当前打开的文件路径并刷新
+        if self.current and os.path.abspath(self.current).startswith(os.path.abspath(src)):
+            self.current = os.path.abspath(self.current).replace(os.path.abspath(src), os.path.abspath(dst), 1)
+        self._refresh_tree(dst)
+        self.hint.setText("已移动 %s" % os.path.basename(src))
+
+    def _filter(self, text):
+        text = text.strip()
+        self.proxy.set_search(text)
+        if text:
+            self.tree.expandAll()
+        else:
+            self.tree.collapseAll()
+
+    def selected_path(self):
+        idx = self.tree.currentIndex()
+        if not idx.isValid():
+            return None
+        return self.model.filePath(self._src_index(idx))
+
+    def _on_click(self, idx):
+        p = self.model.filePath(self._src_index(idx))
+        if os.path.isfile(p):
+            self.load(p)
+
+    def _on_activate(self, idx):
+        p = self.model.filePath(self._src_index(idx))
+        if os.path.isdir(p):
+            self.tree.setExpanded(idx, not self.tree.isExpanded(idx))
+        else:
+            self.load(p)
+
+    # ---------- 右侧：加载与预览 ----------
+    def _stop_media(self):
+        self.video_player.stop()
 
     def load(self, path):
         self.current = path
-        self.editor.setPlainText(J.read(path))
+        self._stop_media()
         self.hint.setText("")
-        self.update_preview()
+        ext = os.path.splitext(path)[1].lower()
 
+        if ext in F.TEXT_EXT:
+            self._load_text(path)
+        elif ext in F.PDF_EXT:
+            self._load_pdf(path)
+        elif ext in F.VIDEO_EXT:
+            self._load_video(path)
+        elif ext in F.IMAGE_EXT:
+            self._load_image(path)
+        else:
+            # 不支持的类型：尝试用系统默认程序打开
+            self._load_unknown(path)
+
+    def _load_text(self, path):
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".md":
+            text = J.read(path)
+            self.editor.setPlainText(text)
+            self._current_kind = "md"
+            self.update_preview()
+            # 默认显示编辑态
+            self.toggle.setChecked(False)
+            self.toggle.setText("预览")
+            self.stack.setCurrentIndex(0)
+            self.b_save.setEnabled(True)
+            self.toggle.setEnabled(True)
+        else:
+            self.text_view.setPlainText(J.read(path))
+            self._current_kind = "text"
+            self.stack.setCurrentIndex(5)
+            self.b_save.setEnabled(False)
+            self.toggle.setEnabled(False)
+
+    def _load_pdf(self, path):
+        err = self.pdf_doc.load(path)
+        if err == QPdfDocument.Error.None_:
+            self._current_kind = "pdf"
+            self.stack.setCurrentIndex(2)
+            self.b_save.setEnabled(False)
+            self.toggle.setEnabled(False)
+        else:
+            self.hint.setText("无法打开 PDF：%s" % err.name)
+            self.stack.setCurrentIndex(6)
+
+    def _load_video(self, path):
+        self.video_player.load(path)
+        self._current_kind = "video"
+        self.stack.setCurrentIndex(3)
+        self.b_save.setEnabled(False)
+        self.toggle.setEnabled(False)
+
+    def _load_image(self, path):
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        img = reader.read()
+        if img.isNull():
+            self.hint.setText("无法显示图片")
+            self.stack.setCurrentIndex(6)
+            return
+        self.image.setPixmap(QPixmap.fromImage(img))
+        self._current_kind = "image"
+        self.stack.setCurrentIndex(4)
+        self.b_save.setEnabled(False)
+        self.toggle.setEnabled(False)
+
+    def _load_unknown(self, path):
+        self.hint.setText("该类型暂不支持预览，将用系统默认程序打开：%s" % os.path.basename(path))
+        self.stack.setCurrentIndex(6)
+        self.b_save.setEnabled(False)
+        self.toggle.setEnabled(False)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    # ---------- Markdown 预览 ----------
     def update_preview(self):
+        if self._current_kind != "md":
+            return
         html = md_to_html(self.editor.toPlainText())
-        # 把相对图片路径换成绝对路径，预览才能显示
-        html = html.replace('src="images/', 'src="%s' % J.images_dir().replace("\\", "/") + "/")
+        base = os.path.dirname(self.current).replace("\\", "/")
+        # 把相对路径的 src 换成绝对路径，预览才能显示图片
+        html = re.sub(r'src="(?!https?://|/|data:)([^"]+)"',
+                      lambda m: 'src="%s/%s"' % (base, m.group(1)), html)
         self.preview.setHtml("<style>%s</style><body>%s</body>" % (CSS_PREVIEW, html))
 
     def toggle_mode(self, checked):
@@ -658,56 +1221,369 @@ class NoteTab(QWidget):
             self.toggle.setText("预览")
         self.editor.setFocus()
 
-    def open_day(self, day):
-        self.date.blockSignals(True)
-        self.date.setDate(QDate.fromString(day, "yyyy-MM-dd"))
-        self.date.blockSignals(False)
-        self.load(J.note_path(day))
-
     def save(self):
-        path = self.current or J.note_path(self.date.date().toString("yyyy-MM-dd"))
-        J.write(path, self.editor.toPlainText())
-        self.current = path
-        self.hint.setText("已保存 %s" % os.path.basename(path))
-        self.paint_list()
-
-    def note_context_menu(self, pos):
-        item = self.files.itemAt(pos)
-        if not item:
+        if self._current_kind != "md" or not self.current:
             return
-        menu = QMenu(self)
-        act_del = menu.addAction("删除笔记")
-        act_del.triggered.connect(lambda: self.delete_note(item.data(Qt.UserRole)))
-        menu.exec(self.files.viewport().mapToGlobal(pos))
+        J.write(self.current, self.editor.toPlainText())
+        self.hint.setText("已保存 %s" % os.path.basename(self.current))
 
-    def delete_note(self, path=None):
-        path = path or (self.files.currentItem().data(Qt.UserRole) if self.files.currentItem() else None)
+    def write_block(self, day, heading, body, before=None):
+        """把一段内容作为独立章节写入当日笔记（由其它页面调用）。返回是否成功。"""
+        path = os.path.normcase(os.path.abspath(J.note_path(day)))
+        if os.path.normcase(os.path.abspath(self.current or "")) == path \
+                and self.editor.toPlainText() != J.read(path):
+            QMessageBox.warning(self, "笔记未保存", "这篇笔记在编辑器里有未保存的修改，请先保存，再写入。")
+            return False
+        text = J.replace_section(J.read(path), heading, body, before)
+        J.write(path, text)
+        self._refresh_tree(path)
+        self.load(path)
+        self.hint.setText("已写入 %s" % os.path.basename(path))
+        return True
+
+    # ---------- AI 助手 ----------
+    def ai_run(self, kind):
+        """kind: polish 润色 / continue 续写 / summary 总结。先生成并预览，确认后才写回编辑器。"""
+        if self._current_kind != "md" or not self.current:
+            QMessageBox.warning(self, "提示", "请先在左侧打开一个 Markdown 笔记")
+            return
+        if not ai_ready(self, self.go_settings) or self.thread:
+            return
+        doc = self.editor.document()
+        cur = self.editor.textCursor()
+        snapshot = doc.toPlainText()
+        job = {"kind": kind, "snapshot": snapshot}
+        if kind == "polish":
+            a, b = sorted((cur.position(), cur.anchor()))
+            if a == b:  # 未选中内容时润色全文
+                a, b = 0, doc.characterCount() - 1
+            src = snapshot[a:b]
+            if not src.strip():
+                QMessageBox.warning(self, "提示", "这篇笔记是空的，没有可润色的内容")
+                return
+            if len(src) > AI.MAX_CHARS:
+                QMessageBox.warning(self, "提示", "要润色的内容太长（%d 字），请只选中其中一部分。" % len(src))
+                return
+            job.update(a=a, b=b, fn=lambda: AI.polish(src), title="润色预览", apply="替换原文",
+                       hint="AI 润色了%s。可以直接修改；确认后会替换原文，替换后可撤销。"
+                            % ("选中内容" if a != b else "全文"))
+        elif kind == "continue":
+            pos = cur.position()
+            if not snapshot[:pos].strip():
+                QMessageBox.warning(self, "提示", "光标前面还没有内容，请先把光标放到需要接着写的地方")
+                return
+            job.update(pos=pos, fn=lambda: AI.continue_writing(snapshot[:pos]), title="续写预览",
+                        apply="插入到光标处", hint="AI 根据光标前的内容续写。可以直接修改；确认后插入到光标位置。")
+        else:
+            if not snapshot.strip():
+                QMessageBox.warning(self, "提示", "这篇笔记是空的，没有可总结的内容")
+                return
+            if len(snapshot) > AI.MAX_CHARS:
+                QMessageBox.warning(self, "提示", "笔记太长（%d 字），目前最多总结 %d 字以内的笔记。" % (len(snapshot), AI.MAX_CHARS))
+                return
+            job.update(fn=lambda: AI.summarize(snapshot), title="总结预览", apply="插入到笔记末尾",
+                       hint="AI 生成的全文要点。可以直接修改；确认后作为一个新章节加到笔记末尾。")
+        self._ai_job = job
+        self._set_ai_busy(True)
+        self.thread = Worker(job["fn"])
+        self.thread.done.connect(self._ai_done)
+        self.thread.fail.connect(self._ai_fail)
+        self.thread.start()
+
+    def _set_ai_busy(self, on):
+        if on == self._ai_busy:
+            return
+        self._ai_busy = on
+        self.b_ai.setEnabled(not on)
+        if on:
+            QApplication.setOverrideCursor(QCursor(Qt.WaitCursor))
+            self.hint.setText("AI 正在处理，请稍候…")
+        else:
+            QApplication.restoreOverrideCursor()
+            self.hint.setText("")
+
+    def _ai_done(self, text):
+        job, self._ai_job, self.thread = self._ai_job, None, None
+        self._set_ai_busy(False)
+        dlg = AiResultDialog(self, job["title"], job["hint"], text, job["apply"])
+        if dlg.exec() == QDialog.Accepted and dlg.text().strip():
+            self._ai_apply(job, dlg.text())
+
+    def _ai_fail(self, msg):
+        self._ai_job, self.thread = None, None
+        self._set_ai_busy(False)
+        self.hint.setText("AI 处理失败：%s" % msg)
+
+    def _ai_apply(self, job, text):
+        """把确认后的结果写回编辑器。文档在生成期间有改动则放弃，避免覆盖用户的新内容。"""
+        if self._current_kind != "md" or self.editor.toPlainText() != job["snapshot"]:
+            QMessageBox.warning(self, "内容已变化", "生成期间笔记内容发生了变化，为避免覆盖，本次结果没有写入。请重新生成。")
+            return
+        if self.toggle.isChecked():
+            self.toggle.setChecked(False)
+            self.toggle_mode(False)
+        cur = self.editor.textCursor()
+        if job["kind"] == "polish":
+            a, b = job["a"], job["b"]
+            cur.beginEditBlock()
+            cur.setPosition(a)
+            cur.setPosition(b, QTextCursor.KeepAnchor)
+            cur.insertText(text)
+            cur.endEditBlock()
+            end = a + len(text.encode("utf-16-le")) // 2  # 文档位置按 UTF-16 计数
+            cur.setPosition(a)
+            cur.setPosition(end, QTextCursor.KeepAnchor)
+            done = "已替换原文"
+        elif job["kind"] == "continue":
+            pos = job["pos"]
+            cur.setPosition(pos)
+            # 光标在句子中间时先换行，避免和上一句连在一起
+            cur.insertText(("" if pos == 0 or job["snapshot"][pos - 1] == "\n" else "\n") + text)
+            done = "已插入到光标处"
+        else:
+            cur.movePosition(QTextCursor.End)
+            # 按笔记结尾的换行情况补足空行，避免多出连续空行
+            tail = job["snapshot"].rstrip("\n")
+            blank = 2 - (len(job["snapshot"]) - len(tail))
+            cur.insertText("\n" * blank + AI.SUMMARY_HEADING + "\n\n" + text.strip() + "\n")
+            done = "已插入到笔记末尾"
+        self.editor.setTextCursor(cur)
+        self.editor.setFocus()
+        self.hint.setText("%s（可撤销，记得点「保存」）" % done)
+
+    # ---------- 文件操作 ----------
+    def _refresh_tree(self, select_path=None):
+        """刷新文件树，可选定位到某个路径。"""
+        self.model.setRootPath(F.library_dir())
+        self.proxy.invalidateFilter()
+        if select_path:
+            src = self.model.index(select_path)
+            self.tree.setCurrentIndex(self.proxy.mapFromSource(src))
+
+    def new_folder(self, parent_dir=None):
+        # 默认建在资料库根目录（支持多个一级目录）；右键文件夹时建在该文件夹下
+        if parent_dir is None:
+            sel = self.selected_path()
+            parent_dir = sel if (sel and os.path.isdir(sel)) else F.library_dir()
+        dlg = _NameDialog(self, "新建文件夹", "文件夹名称：")
+        if dlg.exec() != QDialog.Accepted or not dlg.text_value():
+            return
+        target = os.path.join(parent_dir, dlg.text_value())
+        try:
+            os.makedirs(target, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, "新建失败", str(e))
+            return
+        self._refresh_tree(target)
+        self.hint.setText("已新建文件夹 %s" % dlg.text_value())
+
+    def new_file(self, parent_dir=None):
+        # 新建文件（默认 Markdown，可按扩展名推断类型）
+        if parent_dir is None:
+            sel = self.selected_path()
+            parent_dir = sel if (sel and os.path.isdir(sel)) else F.library_dir()
+        dlg = _NameDialog(self, "新建文件", "文件名（如 笔记.md）：", default=".md")
+        if dlg.exec() != QDialog.Accepted or not dlg.text_value():
+            return
+        name = dlg.text_value()
+        if "." not in name:
+            name += ".md"
+        target = os.path.join(parent_dir, name)
+        if os.path.exists(target):
+            QMessageBox.warning(self, "新建失败", "同名文件已存在：%s" % name)
+            return
+        try:
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("")
+        except OSError as e:
+            QMessageBox.warning(self, "新建失败", str(e))
+            return
+        self._refresh_tree(target)
+        # 新建的 md 文件直接进入编辑
+        if os.path.splitext(name)[1].lower() == ".md":
+            self.load(target)
+        self.hint.setText("已新建文件 %s" % name)
+
+    def rename_current(self):
+        path = self.selected_path()
         if not path:
-            QMessageBox.warning(self, "提示", "请先在左侧选择要删除的笔记")
+            QMessageBox.warning(self, "提示", "请先选择要重命名的文件或文件夹")
+            return
+        dlg = _NameDialog(self, "重命名", "新名称：", default=os.path.basename(path))
+        if dlg.exec() != QDialog.Accepted or not dlg.text_value():
+            return
+        new_name = dlg.text_value()
+        if new_name == os.path.basename(path):
+            return
+        target = os.path.join(os.path.dirname(path), new_name)
+        if os.path.exists(target):
+            QMessageBox.warning(self, "重命名失败", "同名已存在")
+            return
+        try:
+            os.rename(path, target)
+        except OSError as e:
+            QMessageBox.warning(self, "重命名失败", str(e))
+            return
+        if self.current and self.current == path:
+            self.current = target
+        self._refresh_tree(target)
+        self.hint.setText("已重命名为 %s" % new_name)
+
+    def move_to_folder(self):
+        path = self.selected_path()
+        if not path:
+            QMessageBox.warning(self, "提示", "请先选择要移动的文件或文件夹")
+            return
+        dirs = []
+        for entry in os.listdir(F.library_dir()):
+            full = os.path.join(F.library_dir(), entry)
+            if os.path.isdir(full) and entry not in F.HIDDEN_DIRS:
+                dirs.append(full)
+        if not dirs:
+            QMessageBox.information(self, "移动", "当前没有可移动到的文件夹，请先新建文件夹")
+            return
+        # 用列表让用户选目标文件夹
+        box = QDialog(self)
+        box.setWindowTitle("移动到")
+        box.setModal(True)
+        box.setFixedWidth(360)
+        lab = QLabel("选择目标文件夹：")
+        lst = QListWidget()
+        for d in dirs:
+            lst.addItem(os.path.basename(d))
+        lst.setCurrentRow(0)
+        ok = QPushButton("确定")
+        ok.setObjectName("primary")
+        cancel = QPushButton("取消")
+        ok.clicked.connect(box.accept)
+        cancel.clicked.connect(box.reject)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(20, 20, 20, 20)
+        lay.setSpacing(14)
+        lay.addWidget(lab)
+        lay.addWidget(lst)
+        lay.addLayout(btns)
+        if box.exec() != QDialog.Accepted or lst.currentRow() < 0:
+            return
+        target_dir = dirs[lst.currentRow()]
+        if os.path.dirname(path) == target_dir:
+            return
+        target = os.path.join(target_dir, os.path.basename(path))
+        if os.path.exists(target):
+            QMessageBox.warning(self, "移动失败", "目标文件夹已有同名文件")
+            return
+        try:
+            shutil.move(path, target)
+        except OSError as e:
+            QMessageBox.warning(self, "移动失败", str(e))
+            return
+        if self.current and self.current.startswith(path):
+            self.current = self.current.replace(path, target, 1)
+        self._refresh_tree(target)
+        self.hint.setText("已移动到 %s" % os.path.basename(target_dir))
+
+    def import_files(self, target_dir=None):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "导入文件", "", "支持的文件 (*.pdf *.md *.txt *.mp4 *.mov *.mkv *.png *.jpg *.jpeg);;所有文件 (*)")
+        if not paths:
+            return
+        ok, failed = F.import_files(paths, target_dir)
+        msg = "已导入 %d 个文件" % ok
+        if failed:
+            msg += "，失败：%s" % "、".join(failed)
+        self.hint.setText(msg)
+        self._refresh_tree()
+
+    def tree_menu(self, pos):
+        idx = self.tree.indexAt(pos)
+        menu = QMenu(self)
+        src = self._src_index(idx) if idx.isValid() else None
+        path = self.model.filePath(src) if src and src.isValid() else None
+
+        if path and os.path.isdir(path):
+            act_newdir = menu.addAction("新建子文件夹")
+            act_newdir.triggered.connect(lambda: self.new_folder(path))
+            act_newfile = menu.addAction("新建文件")
+            act_newfile.triggered.connect(lambda: self.new_file(path))
+            menu.addSeparator()
+            act_import_here = menu.addAction("导入文件到此处…")
+            act_import_here.triggered.connect(lambda: self.import_files(path))
+        elif path and os.path.isfile(path):
+            act_open = menu.addAction("打开")
+            act_open.triggered.connect(lambda: self.load(path))
+            menu.addSeparator()
+            act_move = menu.addAction("移动到文件夹…")
+            act_move.triggered.connect(self.move_to_folder)
+            act_ren = menu.addAction("重命名")
+            act_ren.triggered.connect(self.rename_current)
+            act_del = menu.addAction("删除")
+            act_del.triggered.connect(self.delete_current)
+        else:
+            act_newdir = menu.addAction("新建文件夹")
+            act_newdir.triggered.connect(lambda: self.new_folder(F.library_dir()))
+            act_newfile = menu.addAction("新建文件")
+            act_newfile.triggered.connect(lambda: self.new_file(F.library_dir()))
+            menu.addSeparator()
+            act_import = menu.addAction("导入文件到资料库…")
+            act_import.triggered.connect(self.import_files)
+        menu.addSeparator()
+        act_open_dir = menu.addAction("在资源管理器中打开")
+        act_open_dir.triggered.connect(self.open_in_explorer)
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def delete_current(self):
+        path = self.selected_path()
+        if not path:
+            QMessageBox.warning(self, "提示", "请先在左侧选择要删除的文件或文件夹")
             return
         name = os.path.basename(path)
-        if QMessageBox.question(self, "删除笔记", "确定删除「%s」吗？此操作不可恢复。" % name) != QMessageBox.Yes:
+        kind = "文件夹" if os.path.isdir(path) else "文件"
+        if QMessageBox.question(self, "删除", "确定删除%s「%s」吗？此操作不可恢复。" % (kind, name)) != QMessageBox.Yes:
             return
-        if J.delete(path):
-            if self.current == path:
-                self.current = None
-                self.editor.clear()
-            self.hint.setText("已删除 %s" % name)
-            self.paint_list()
-        else:
-            QMessageBox.warning(self, "删除失败", "无法删除 %s" % name)
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        except OSError as e:
+            QMessageBox.warning(self, "删除失败", str(e))
+            return
+        if self.current and self.current.startswith(path):
+            self.current = None
+            self.stack.setCurrentIndex(6)
+            self._current_kind = None
+        self._refresh_tree()
+        self.hint.setText("已删除 %s" % name)
 
-    def make_review(self, kind):
-        path, n = J.period_review(kind)
-        self.paint_list()
+    def open_in_explorer(self):
+        target = self.selected_path() or F.library_dir()
+        os.startfile(target)
+
+    # ---------- 兼容旧接口：从「市场情绪」打开当日笔记 ----------
+    def open_day(self, day):
+        path = J.note_path(day)
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("")
+        src = self.model.index(path)
+        self.tree.setCurrentIndex(self.proxy.mapFromSource(src))
         self.load(path)
-        self.hint.setText("已汇总 %d 天的每日笔记" % n)
 
+    # ---------- 复盘笔记：按模板新建 / 周月复盘 ----------
     def new_note(self):
-        day = self.date.date().toString("yyyy-MM-dd")
-        if J.load(day).strip() and QMessageBox.question(self, "覆盖", "当天已有笔记，覆盖吗？") != QMessageBox.Yes:
+        """按复盘模板新建笔记（自动填充行情/自选股/交易数据），点击时选择日期。"""
+        dlg = _DateDialog(self)
+        if dlg.exec() != QDialog.Accepted:
             return
-        watch = ["| 代码 | 名称 | 现价 | 3日累计 | 10日累计 | 30日累计 | 换手率 | 状态 |", "|---|---|---|---|---|---|---|---|"]
+        day = dlg.get_date()
+        if J.load(day).strip() and QMessageBox.question(self, "覆盖", "%s 已有笔记，覆盖吗？" % day) != QMessageBox.Yes:
+            return
+        watch = ["| 代码 | 名称 | 现价 | 3日累计 | 10日累计 | 30日累计 | 换手率 | 状态 |",
+                 "|---|---|---|---|---|---|---|---|"]
         for res in self.get_results():
             state, _ = state_text(res)
             to = res["turnover"]
@@ -717,9 +1593,24 @@ class NoteTab(QWidget):
         lines = ["- %s %s %s %s股 @%.2f" % (t[1], t[2], t[3], t[4], t[6]) for t in self.get_trades() if t[1] == day]
         m = self.get_market(day)
         market = "- 市场数据：%s\n" % S.summary(m) if m else ""
+        path = J.note_path(day)
         self.editor.setPlainText(J.template(day, market, "\n".join(watch), "\n".join(lines)))
-        self.current = J.note_path(day)
-        self.hint.setText("已生成模板，保存后写入 notes 文件夹")
+        self.current = path
+        self._current_kind = "md"
+        self.toggle.setChecked(False)
+        self.toggle.setText("预览")
+        self.b_save.setEnabled(True)
+        self.toggle.setEnabled(True)
+        self.stack.setCurrentIndex(0)
+        self.hint.setText("已生成复盘模板，点「保存」写入 %s" % os.path.basename(path))
+        self._refresh_tree(path)
+
+    def make_review(self, kind):
+        """生成周 / 月复盘（汇总区间内每日笔记的做对做错与反思）。"""
+        path, n = J.period_review(kind)
+        self._refresh_tree(path)
+        self.load(path)
+        self.hint.setText("已汇总 %d 天的每日笔记" % n)
 
 
 class MarketTab(QWidget):
@@ -727,10 +1618,13 @@ class MarketTab(QWidget):
 
     HEAD = ["一", "二", "三", "四", "五", "六", "日"]
 
-    def __init__(self, open_note):
+    def __init__(self, open_note, write_note=None):
         super().__init__()
         self.open_note = open_note
+        self.write_note = write_note    # 把小结写入当日笔记，由主窗口提供
+        self.go_settings = None
         self.thread = None
+        self.r = None                    # 当前选中日期的记录
         today = dt.date.today()
         self.y, self.m = today.year, today.month
         self.month_label = QLabel()
@@ -761,12 +1655,20 @@ class MarketTab(QWidget):
         self.pool = mk_table(["代码", "名称", "连板数", "首次封板", "炸板次数", "行业"])
         b_note = QPushButton("打开当日笔记")
         b_note.setObjectName("primary")
+        self.b_ai = QPushButton("AI 生成小结")
+        self.b_ai.setEnabled(False)
+        self.b_ai.setToolTip("根据当天的市场数据生成情绪小结，确认后写入当日笔记")
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addWidget(b_note)
+        btn_row.addWidget(self.b_ai)
+        btn_row.addStretch()
         right = QVBoxLayout()
         right.setSpacing(8)
         right.addWidget(self.day_label)
         right.addWidget(self.day_summary)
         right.addWidget(self.pool, 1)
-        right.addWidget(b_note)
+        right.addLayout(btn_row)
         right_w = QWidget()
         right_w.setLayout(right)
         split = QSplitter(Qt.Horizontal)
@@ -794,6 +1696,7 @@ class MarketTab(QWidget):
         b_ref.clicked.connect(self.refresh)
         self.cal.cellClicked.connect(self.pick)
         b_note.clicked.connect(self.note)
+        self.b_ai.clicked.connect(self.ai_brief)
         self.selected = None
         self.paint()
 
@@ -867,6 +1770,8 @@ class MarketTab(QWidget):
         self.selected = day
         self._select_cell(day)
         r = S.get(day)
+        self.r = r
+        self.b_ai.setEnabled(bool(r))
         if not r:
             self.day_label.setText("%s：没有记录" % day)
             self.day_summary.setText("")
@@ -884,6 +1789,37 @@ class MarketTab(QWidget):
     def note(self):
         if self.selected:
             self.open_note(self.selected)
+
+    def ai_brief(self):
+        """根据选中日期的市场数据生成情绪小结，预览确认后写入当日笔记。"""
+        r = self.r
+        if not r or not ai_ready(self, self.go_settings) or self.thread:
+            return
+        self.b_ai.setEnabled(False)
+        self.status.setText("正在生成 %s 的市场情绪小结，请稍候…" % r["day"])
+        self.thread = Worker(lambda: AI.market_brief(r, S.get(r["day"], before=True)))
+        self.thread.done.connect(self._brief_done)
+        self.thread.fail.connect(self._brief_fail)
+        self.thread.start()
+
+    def _brief_end(self):
+        self.thread = None
+        self.b_ai.setEnabled(bool(self.r))
+        self.status.setText("")
+
+    def _brief_fail(self, msg):
+        self._brief_end()
+        self.status.setText("生成失败：%s" % msg)
+
+    def _brief_done(self, text):
+        self._brief_end()
+        day = self.r["day"]
+        dlg = AiResultDialog(
+            self, "市场情绪小结",
+            "AI 根据 %s 的市场数据生成，可以直接修改。确认后写入当日笔记；再次生成会替换笔记里原有的小结。" % day,
+            text, "写入当日笔记")
+        if dlg.exec() == QDialog.Accepted and dlg.text().strip() and self.write_note:
+            self.write_note(day, dlg.text())
 
 
 class TradeTab(QWidget):
@@ -961,6 +1897,337 @@ class TradeTab(QWidget):
             % (s["n"], s["closed"], s["win_rate"] * 100, s["avg_win"], s["avg_loss"], ratio, s["pnl"], s["fee"]))
 
 
+class NewPasswordDialog(QDialog):
+    """在设置页设置或修改启动密码：输入两次新密码。"""
+
+    def __init__(self, parent=None, title="设置启动密码"):
+        super().__init__(parent)
+        self.setWindowTitle(APP_NAME + " · " + title)
+        self.setModal(True)
+        self.setFixedWidth(340)
+        head = QLabel(title)
+        head.setObjectName("pageTitle")
+        hint = QLabel("密码仅本地保存，忘记无法找回。")
+        hint.setObjectName("muted")
+        self.pw1 = QLineEdit()
+        self.pw1.setEchoMode(QLineEdit.Password)
+        self.pw1.setPlaceholderText("输入新密码（至少 4 位）")
+        self.pw2 = QLineEdit()
+        self.pw2.setEchoMode(QLineEdit.Password)
+        self.pw2.setPlaceholderText("再次输入确认")
+        self.ok = QPushButton("确定")
+        self.ok.setObjectName("primary")
+        self.ok.setDefault(True)
+        cancel = QPushButton("取消")
+        form = QFormLayout()
+        form.addRow("新密码", self.pw1)
+        form.addRow("确认密码", self.pw2)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(cancel)
+        btns.addWidget(self.ok)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 20, 20, 20)
+        lay.setSpacing(12)
+        lay.addWidget(head)
+        lay.addWidget(hint)
+        lay.addLayout(form)
+        lay.addLayout(btns)
+        self.ok.clicked.connect(self._try)
+        cancel.clicked.connect(self.reject)
+        for e in (self.pw1, self.pw2):
+            e.returnPressed.connect(self._try)
+
+    def _try(self):
+        pw = self.pw1.text()
+        if len(pw) < 4:
+            QMessageBox.warning(self, "提示", "密码至少 4 位")
+            return
+        if pw != self.pw2.text():
+            QMessageBox.warning(self, "提示", "两次输入不一致，请重新输入")
+            self.pw1.clear()
+            self.pw2.clear()
+            self.pw1.setFocus()
+            return
+        self.accept()
+
+    def password(self):
+        return self.pw1.text()
+
+
+class SettingsTab(QWidget):
+    """设置：启动密码开关、大模型 API 配置。"""
+
+    def __init__(self):
+        super().__init__()
+        self.thread = None
+        body = QVBoxLayout()
+        body.setContentsMargins(24, 20, 24, 20)
+        body.setSpacing(14)
+        body.addWidget(self._build_password())
+        body.addWidget(self._build_llm())
+        body.addStretch()
+        inner = QWidget()
+        inner.setObjectName("settingsBody")
+        inner.setLayout(body)
+        inner.setMaximumWidth(880)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+        scroll.setWidget(inner)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(scroll)
+        self._refresh_password()
+
+    @staticmethod
+    def _card(title, desc):
+        card = QWidget()
+        card.setObjectName("card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+        t = QLabel(title)
+        t.setObjectName("cardTitle")
+        d = QLabel(desc)
+        d.setObjectName("muted")
+        d.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(d)
+        return card, lay
+
+    @staticmethod
+    def _section(text):
+        """表单内的分组小标题（带细分隔线），用于基础/高级参数分块。"""
+        w = QWidget()
+        w.setObjectName("plain")
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 12, 0, 2)
+        lay.setSpacing(6)
+        lbl = QLabel(text)
+        lbl.setObjectName("formSection")
+        lay.addWidget(lbl)
+        line = QFrame()
+        line.setObjectName("formDivider")
+        line.setFrameShape(QFrame.HLine)
+        line.setFrameShadow(QFrame.Plain)
+        line.setFixedHeight(1)
+        lay.addWidget(line)
+        return w
+
+    @staticmethod
+    def _form(rows):
+        """所有行共用同一个 QFormLayout，标签列与输入列自然对齐；
+        行项为字符串时作为分组小标题插入。"""
+        form = QFormLayout()
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(12)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        for item in rows:
+            if isinstance(item, str):
+                form.addRow(SettingsTab._section(item))
+                continue
+            label, field = item
+            lbl = QLabel(label)
+            lbl.setObjectName("formLabel")
+            lbl.setMinimumWidth(88)
+            if isinstance(field, QCheckBox):
+                # 只占内容宽度，避免点击区被拉伸到整行
+                field.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            else:
+                field.setMinimumWidth(280)
+                field.setMaximumWidth(560)
+            form.addRow(lbl, field)
+        return form
+
+    # ---------- 启动密码 ----------
+    def _build_password(self):
+        card, lay = self._card("启动密码", "开启后，每次启动软件都需要输入密码才能进入。密码仅保存在本机，忘记后无法找回。")
+        self.pw_state = QLabel()
+        self.pw_state.setWordWrap(True)
+        self.pw_toggle = QCheckBox("启动时要求输入密码")
+        self.pw_change = QPushButton("修改密码")
+        row = QHBoxLayout()
+        row.addWidget(self.pw_change)
+        row.addStretch()
+        lay.addWidget(self.pw_state)
+        lay.addWidget(self.pw_toggle)
+        lay.addLayout(row)
+        self.pw_toggle.clicked.connect(self.toggle_password)
+        self.pw_change.clicked.connect(self.change_password)
+        return card
+
+    def _refresh_password(self):
+        on = password_exists()
+        self.pw_state.setText("当前状态：%s" % (
+            "<span style='color:#1a9c4b;font-weight:600;'>已开启</span>，启动时需输入密码" if on
+            else "<span style='color:#6b7280;'>已关闭</span>，启动后直接进入"))
+        self.pw_toggle.setChecked(on)
+        self.pw_change.setEnabled(on)
+
+    def toggle_password(self, checked):
+        if checked and not password_exists():
+            dlg = NewPasswordDialog(self, "设置启动密码")
+            if dlg.exec() == QDialog.Accepted:
+                set_password(dlg.password())
+            else:
+                self.pw_toggle.setChecked(False)
+        elif not checked and password_exists():
+            if QMessageBox.question(self, "关闭启动密码", "关闭后，任何人打开本软件都可以直接进入。确定关闭吗？") != QMessageBox.Yes:
+                self.pw_toggle.setChecked(True)
+                return
+            clear_password()
+        self._refresh_password()
+
+    def change_password(self):
+        dlg = NewPasswordDialog(self, "修改启动密码")
+        if dlg.exec() == QDialog.Accepted:
+            set_password(dlg.password())
+
+    # ---------- 大模型 API ----------
+    def _build_llm(self):
+        card, lay = self._card(
+            "大模型 API", "接入 OpenAI 兼容接口（DeepSeek、通义千问、智谱、Kimi、Ollama 等）。"
+                           "密钥经本机加密后保存，只在调用接口时发送给所填的接口地址。")
+        self.provider = QComboBox()
+        self.provider.addItems(ST.PROVIDER_NAMES)
+        self.base_url = QLineEdit()
+        self.base_url.setPlaceholderText("https://api.deepseek.com")
+        self.api_key = QLineEdit()
+        self.api_key.setEchoMode(QLineEdit.Password)
+        self.api_key.setPlaceholderText("sk-…（本地 Ollama 可留空）")
+        self.show_key = QCheckBox("显示密钥")
+        self.model = QLineEdit()
+        self.model.setPlaceholderText("模型名称，以服务商官网为准")
+        self.temperature = QDoubleSpinBox()
+        self.temperature.setRange(0, 2)
+        self.temperature.setSingleStep(0.1)
+        self.temperature.setDecimals(1)
+        self.max_tokens = QSpinBox()
+        self.max_tokens.setRange(256, 65536)
+        self.max_tokens.setSingleStep(256)
+        self.max_tokens.setSuffix(" tokens")
+        self.timeout = QSpinBox()
+        self.timeout.setRange(5, 600)
+        self.timeout.setSuffix(" 秒")
+        # 扁平显示：不画右侧上下箭头，直接输入数字；高度与文本输入框对齐
+        row_h = self.base_url.sizeHint().height()
+        for box in (self.temperature, self.max_tokens, self.timeout):
+            box.setButtonSymbols(QSpinBox.NoButtons)
+            box.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            box.setFixedHeight(row_h)
+        # 基础配置与高级参数放在同一个表单里，保证标签列、输入框起始位置完全对齐
+        lay.addLayout(self._form([
+            ("服务商", self.provider), ("接口地址", self.base_url), ("API 密钥", self.api_key),
+            ("", self.show_key), ("模型", self.model),
+            "高级参数",
+            ("生成随机性", self.temperature), ("单次回复上限", self.max_tokens), ("超时时间", self.timeout),
+        ]))
+
+        self.b_save = QPushButton("保存配置")
+        self.b_save.setObjectName("primary")
+        self.b_test = QPushButton("测试连接")
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btns.addWidget(self.b_save)
+        btns.addWidget(self.b_test)
+        btns.addStretch()
+        lay.addLayout(btns)
+        self.llm_state = QLabel()
+        self.llm_state.setObjectName("muted")
+        self.llm_state.setWordWrap(True)
+        lay.addWidget(self.llm_state)
+
+        self.provider.currentIndexChanged.connect(self.pick_provider)
+        self.show_key.toggled.connect(self.toggle_key)
+        self.b_save.clicked.connect(self.save_llm)
+        self.b_test.clicked.connect(self.test_llm)
+        self._fill_llm()
+        return card
+
+    def _fill_llm(self):
+        cfg = ST.load()
+        name = cfg.get("provider") or "自定义"
+        self.provider.setCurrentIndex(ST.PROVIDER_NAMES.index(name) if name in ST.PROVIDER_NAMES else 0)
+        self.base_url.setText(cfg.get("base_url") or "")
+        self.model.setText(cfg.get("model") or "")
+        try:
+            self.api_key.setText(ST.api_key(cfg))
+        except ValueError as e:
+            self.api_key.clear()
+            self.llm_state.setText(str(e))
+        self.temperature.setValue(float(cfg.get("temperature", 0.7)))
+        self.max_tokens.setValue(int(cfg.get("max_tokens", 2048)))
+        self.timeout.setValue(int(cfg.get("timeout", 60)))
+
+    def pick_provider(self, i):
+        """选择预设服务商时自动填入地址和模型；地址已被改过则不覆盖。"""
+        _, base, model = ST.PROVIDERS[i]
+        if not base:
+            return
+        cur = self.base_url.text().strip()
+        if cur and cur not in [p[1] for p in ST.PROVIDERS]:
+            return
+        self.base_url.setText(base)
+        self.model.setText(model)
+
+    def toggle_key(self, show):
+        self.api_key.setEchoMode(QLineEdit.Normal if show else QLineEdit.Password)
+
+    def form_cfg(self):
+        return {
+            "provider": self.provider.currentText(),
+            "base_url": self.base_url.text().strip().rstrip("/"),
+            "api_key": self.api_key.text().strip(),
+            "model": self.model.text().strip(),
+            "temperature": round(self.temperature.value(), 1),
+            "max_tokens": self.max_tokens.value(),
+            "timeout": self.timeout.value(),
+        }
+
+    def save_llm(self):
+        cfg = self.form_cfg()
+        if cfg["base_url"] and not cfg["base_url"].startswith(("http://", "https://")):
+            QMessageBox.warning(self, "提示", "接口地址需以 http:// 或 https:// 开头")
+            return
+        if cfg["base_url"] and not cfg["model"]:
+            QMessageBox.warning(self, "提示", "请填写模型名称")
+            return
+        cfg["api_key"] = ST.protect_key(cfg["api_key"])
+        ST.save(cfg)
+        self._fill_llm()
+        self.llm_state.setText("已保存" if cfg["base_url"] else "已保存（未配置大模型）")
+
+    def test_llm(self):
+        cfg = self.form_cfg()
+        if not (cfg["base_url"] and cfg["model"]):
+            QMessageBox.warning(self, "提示", "请先填写接口地址和模型")
+            return
+        if self.thread:
+            return
+        self.b_test.setEnabled(False)
+        self.llm_state.setText("正在连接，请稍候…")
+        self.thread = Worker(lambda: ST.test_connection(cfg))
+        self.thread.done.connect(self._test_done)
+        self.thread.fail.connect(self._test_fail)
+        self.thread.start()
+
+    def _test_done(self, result):
+        text, secs = result
+        self._test_end("连接成功，耗时 %.1f 秒，模型回复：%s" % (secs, text))
+
+    def _test_fail(self, msg):
+        self._test_end("连接失败：%s" % msg)
+
+    def _test_end(self, msg):
+        self.thread = None
+        self.b_test.setEnabled(True)
+        self.llm_state.setText(msg)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -968,11 +2235,16 @@ class MainWindow(QMainWindow):
         self.resize(1280, 820)
         self.setMinimumSize(960, 640)
         self.alert = AlertTab()
-        self.market = MarketTab(self.open_note)
-        self.notes = NoteTab(lambda: self.alert.results, T.all_trades, S.get)
+        self.notes = LibraryTab(lambda: self.alert.results, T.all_trades, S.get)
+        self.settings = SettingsTab()
+        go_settings = lambda: self.tabs.setCurrentWidget(self.settings)
+        self.notes.go_settings = go_settings
+        self.market = MarketTab(self.open_note, self.write_note)
+        self.market.go_settings = go_settings
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        for w, t in ((self.alert, "异动触发线"), (self.market, "市场情绪"), (self.notes, "每日笔记"), (TradeTab(), "交易记录")):
+        for w, t in ((self.alert, "异动触发线"), (self.market, "市场情绪"), (self.notes, "资料库"),
+                     (TradeTab(), "交易记录"), (self.settings, "设置")):
             self.tabs.addTab(w, t)
         holder = QWidget()
         hlay = QVBoxLayout(holder)
@@ -984,20 +2256,43 @@ class MainWindow(QMainWindow):
         self.notes.open_day(day)
         self.tabs.setCurrentWidget(self.notes)
 
+    def write_note(self, day, body):
+        """把 AI 生成的市场情绪小结作为独立章节写入当日笔记，并切换到资料库。"""
+        if self.notes.write_block(day, AI.MARKET_HEADING, body, before="## 二、"):
+            self.tabs.setCurrentWidget(self.notes)
+
     def closeEvent(self, e):
-        for t in (self.alert.thread, self.market.thread):
-            if t:
-                t.wait(3000)
+        for t in (self.alert.thread, self.market.thread, self.notes.thread, self.settings.thread):
+            if t and t.isRunning() and not t.wait(3000):
+                # 网络请求无法中途打断；等待超时后强制结束，避免退出时报错
+                t.terminate()
+                t.wait(1000)
         super().closeEvent(e)
 
 
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    # 统一选中高亮为浅蓝，避免 Fusion 默认深蓝选中块（尤其文件树的展开箭头列）
+    from PySide6.QtGui import QColor, QPalette
+    pal = app.palette()
+    pal.setColor(QPalette.Highlight, QColor("#e8f0fe"))
+    pal.setColor(QPalette.HighlightedText, QColor("#1f2329"))
+    app.setPalette(pal)
+    # 加载 Qt 中文翻译，让 QMessageBox / QFileDialog 等内置对话框按钮显示中文
+    from PySide6.QtCore import QLibraryInfo, QLocale, QTranslator
+    trans_dir = QLibraryInfo.path(QLibraryInfo.TranslationsPath)
+    locale = QLocale(QLocale.Chinese, QLocale.China)
+    for base in ("qtbase", "qt"):
+        tr = QTranslator(app)
+        if tr.load(locale, base, "_", trans_dir):
+            app.installTranslator(tr)
     app.setStyleSheet(load_style())
-    dlg = PasswordDialog()
-    if dlg.exec() != QDialog.Accepted:
-        sys.exit(0)
+    # 仅当启动密码已开启时才要求输入
+    if password_exists():
+        dlg = PasswordDialog()
+        if dlg.exec() != QDialog.Accepted:
+            sys.exit(0)
     win = MainWindow()
     win.show()
     win.alert.refresh()

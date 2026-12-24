@@ -12,7 +12,8 @@ SECTIONS = {"做对 / 做错": "五", "反思": "七"}
 
 
 def notes_dir():
-    p = os.path.join(D.base_dir(), "data", "notes")
+    """默认笔记目录：data/notes/笔记（存放每日复盘笔记）。"""
+    p = os.path.join(D.base_dir(), "data", "notes", "笔记")
     os.makedirs(p, exist_ok=True)
     return p
 
@@ -145,6 +146,32 @@ def period_review(kind, day=None):
     path = os.path.join(notes_dir(), fname)
     write(path, "\n".join(lines))
     return path, len(days)
+
+
+def replace_section(text, heading, body, before=None):
+    """把 body 作为一个二级章节（标题 heading）写入笔记。
+
+    已有同名章节则整段替换；否则插到标题以 before 开头的章节前面，找不到就追加到末尾。其余内容原样保留。
+    """
+    lines = text.split("\n")
+    out, i, n = [], 0, len(lines)
+    while i < n:
+        if lines[i].strip() == heading:
+            i += 1
+            while i < n and not lines[i].startswith("## "):
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    block = [heading, "", body.strip(), ""]
+    idx = next((k for k, l in enumerate(out) if before and l.startswith(before)), None)
+    if idx is not None:
+        out[idx:idx] = block + [""]
+    else:
+        while out and not out[-1].strip():
+            out.pop()
+        out += [""] + block
+    return "\n".join(out)
 
 
 def template(day, market_lines, watch_lines, trade_lines):

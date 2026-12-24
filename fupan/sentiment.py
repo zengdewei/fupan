@@ -66,8 +66,10 @@ def days_in(y, m):
     return out
 
 
-def get(day):
-    for row in _db().execute("SELECT * FROM sentiment WHERE day=?", (day,)):
+def get(day, before=False):
+    """读取某天的记录；before=True 时取该日期之前最近一个交易日的记录（用于对比）。"""
+    for row in _db().execute("SELECT * FROM sentiment WHERE day %s ? ORDER BY day DESC LIMIT 1"
+                             % ("<" if before else "="), (day,)):
         return {"day": row[0], "up": row[1], "down": row[2], "flat": row[3], "zt": row[4], "dt": row[5],
                 "zb": row[6], "max_lbc": row[7], "amount": row[8], "pool": json.loads(row[9] or "[]")}
     return None

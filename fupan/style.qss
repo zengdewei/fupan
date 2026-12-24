@@ -5,7 +5,7 @@
 
 /* ---------- 全局 ---------- */
 QWidget {
-    background: #f5f6f8;
+    background: #f0f2f5;
     color: #1f2329;
     font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
     font-size: 13px;
@@ -13,14 +13,14 @@ QWidget {
 
 /* 主窗口 */
 QMainWindow, QWidget#central {
-    background: #f5f6f8;
+    background: #f0f2f5;
 }
 
 /* ---------- 卡片容器 ---------- */
 QWidget#card {
     background: #ffffff;
     border: 1px solid #e6e8ec;
-    border-radius: 8px;
+    border-radius: 10px;
 }
 
 /* ---------- 标题 / 说明 ---------- */
@@ -34,16 +34,66 @@ QLabel#muted {
     font-size: 12px;
 }
 QLabel#statBar {
-    color: #374151;
+  color: #374151;
+}
+/* 设置页卡片标题 */
+QLabel#cardTitle {
+  font-size: 15px;
+  font-weight: 600;
+  color: #1f2329;
+}
+/* 设置页：卡片内部容器不抢卡片的白底 */
+QWidget#settingsBody {
+  background: #f0f2f5;
+}
+/* 白卡片内的文字、复选框和无背景容器不吃全局灰底
+   注意：复选框必须用 background:none，transparent 会让 Qt 走样式盒模型，
+   导致勾选框在控件内部整体右移约 24px、无法与输入框左对齐 */
+QWidget#card QLabel, QWidget#card QWidget#plain {
+  background: transparent;
+}
+QWidget#card QCheckBox, QCheckBox {
+  background: none;
+}
+/* 设置页表单：分组小标题、分隔线与标签 */
+QLabel#formSection {
+  color: #6b7280;
+  font-size: 12px;
+  font-weight: 600;
+}
+QFrame#formDivider {
+  background: #eef0f3;
+  border: none;
+  max-height: 1px;
+}
+QLabel#formLabel {
+  color: #374151;
+  font-size: 13px;
+}
+QScrollArea {
+  background: transparent;
+}
+QCheckBox {
+  background: none;
+  spacing: 8px;
+}
+QCheckBox::indicator {
+  width: 18px;
+  height: 18px;
+}
+QLabel#emptyState {
+    background: #ffffff;
+    border: 1px dashed #d5dae2;
+    border-radius: 10px;
 }
 
 /* ---------- 按钮 ---------- */
 QPushButton {
     background: #ffffff;
     border: 1px solid #d0d5dd;
-    border-radius: 6px;
+    border-radius: 7px;
     padding: 6px 14px;
-    min-height: 20px;
+    min-height: 22px;
     color: #1f2329;
 }
 QPushButton:hover {
@@ -81,32 +131,51 @@ QPushButton#danger:hover {
 }
 
 /* ---------- 输入框 ---------- */
-QLineEdit, QDateEdit, QComboBox {
-    background: #ffffff;
-    border: 1px solid #d0d5dd;
-    border-radius: 6px;
-    padding: 5px 10px;
-    min-height: 20px;
-    selection-background-color: #2563eb;
+QLineEdit, QDateEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+  background: #ffffff;
+  border: 1px solid #d0d5dd;
+  border-radius: 7px;
+  padding: 6px 10px;
+  min-height: 22px;
+  selection-background-color: #2563eb;
 }
-QLineEdit:focus, QDateEdit:focus, QComboBox:focus {
-    border: 1px solid #2563eb;
+QLineEdit:focus, QDateEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+  border: 1px solid #2563eb;
 }
 QLineEdit::placeholder {
-    color: #9aa1ad;
+  color: #9aa1ad;
+}
+/* 下拉框：去掉箭头处的方框，弹出列表用浅色样式 */
+QComboBox::drop-down {
+  border: none;
+  width: 26px;
+}
+QComboBox QAbstractItemView {
+  background: #ffffff;
+  border: 1px solid #e6e8ec;
+  selection-background-color: #e8f0fe;
+  selection-color: #1f2329;
+  outline: none;
+  padding: 4px;
+}
+/* 数字输入框：内嵌的编辑框不再画边框 */
+QSpinBox QLineEdit, QDoubleSpinBox QLineEdit {
+  border: none;
+  background: transparent;
+  padding: 0;
 }
 
 /* ---------- 标签页 ---------- */
 QTabWidget::pane {
     border: 1px solid #e6e8ec;
     background: #ffffff;
-    border-radius: 8px;
+    border-radius: 10px;
     top: -1px;
 }
 QTabBar::tab {
     background: transparent;
     color: #5f6672;
-    padding: 9px 22px;
+    padding: 10px 22px;
     margin-right: 2px;
     border: none;
     border-bottom: 2px solid transparent;
@@ -125,7 +194,7 @@ QTabBar::tab:selected {
 QTableWidget {
     background: #ffffff;
     border: 1px solid #e6e8ec;
-    border-radius: 6px;
+    border-radius: 8px;
     gridline-color: #eef0f3;
     alternate-background-color: #fafbfc;
     selection-background-color: #e8f0fe;
@@ -155,7 +224,7 @@ QTableCornerButton::section {
 QListWidget {
     background: #ffffff;
     border: 1px solid #e6e8ec;
-    border-radius: 6px;
+    border-radius: 8px;
     outline: none;
 }
 QListWidget::item {
@@ -168,18 +237,45 @@ QListWidget::item:selected {
     border-left: 3px solid #2563eb;
 }
 
-/* ---------- 月历选中态 ---------- */
-QTableWidget#cal::item:selected {
-    background: #2563eb;
-    color: #ffffff;
-}
-
-/* ---------- 编辑器 ---------- */
-QPlainTextEdit {
+/* ---------- 文件树 ---------- */
+QTreeView {
     background: #ffffff;
     border: 1px solid #e6e8ec;
+    border-radius: 8px;
+    outline: none;
+    padding: 5px;
+}
+QTreeView::item {
+    padding: 5px 6px;
     border-radius: 6px;
-    selection-background-color: #c7d9fd;
+    margin: 1px 0;
+}
+QTreeView::item:hover {
+    background: #f3f6fb;
+}
+QTreeView::item:selected {
+    background: #e8f0fe;
+    color: #1f2329;
+    border: none;
+}
+QTreeView::item:selected:active {
+    background: #dbe7fd;
+}
+/* 分支箭头：保留系统展开/收起图标，并让分支区域透明、不被选中高亮 */
+QTreeView::branch {
+    background: transparent;
+    border: none;
+}
+QTreeView::branch:selected {
+    background: #e8f0fe;
+    border: none;
+}
+
+/* ---------- 图片查看器 ---------- */
+QLabel#imageView {
+    background: #1f2329;
+    border: 1px solid #e6e8ec;
+    border-radius: 8px;
 }
 
 /* ---------- 分割条 ---------- */
@@ -189,7 +285,36 @@ QSplitter::handle {
     height: 6px;
 }
 QSplitter::handle:hover {
-    background: #dbe2ec;
+    background: #c9d4e4;
+}
+QSplitter::handle:pressed {
+    background: #2563eb;
+}
+
+/* ---------- 视频播放器 ---------- */
+QSlider::groove:horizontal {
+    height: 4px;
+    background: #dde1e7;
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background: #2563eb;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #ffffff;
+    border: 2px solid #2563eb;
+    width: 12px;
+    height: 12px;
+    margin: -5px 0;
+    border-radius: 7px;
+}
+QSlider::handle:horizontal:hover {
+    background: #e8f0fe;
+}
+QSlider::add-page:horizontal {
+    background: #dde1e7;
+    border-radius: 2px;
 }
 
 /* ---------- 滚动条 ---------- */
@@ -231,4 +356,25 @@ QToolTip {
     padding: 5px 8px;
     border-radius: 4px;
     font-size: 12px;
+}
+
+/* ---------- 菜单 ---------- */
+QMenu {
+    background: #ffffff;
+    border: 1px solid #e6e8ec;
+    border-radius: 8px;
+    padding: 5px;
+}
+QMenu::item {
+    padding: 7px 24px 7px 14px;
+    border-radius: 5px;
+}
+QMenu::item:selected {
+    background: #e8f0fe;
+    color: #1f2329;
+}
+QMenu::separator {
+    height: 1px;
+    background: #eef0f3;
+    margin: 5px 8px;
 }
