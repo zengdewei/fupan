@@ -33,6 +33,15 @@ QLabel#muted {
     color: #6b7280;
     font-size: 12px;
 }
+/* 页面口径提示条（异动触发线等） */
+QLabel#hintBanner {
+    background: #f5f8ff;
+    border: 1px solid #dbe6fb;
+    border-radius: 8px;
+    color: #4b5563;
+    font-size: 12px;
+    padding: 8px 12px;
+}
 QLabel#statBar {
   color: #374151;
 }

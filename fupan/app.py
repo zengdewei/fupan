@@ -253,6 +253,85 @@ def state_text(res):
     return ("接近 " + " ".join(near) if near else "正常"), AMBER if near else GREEN
 
 
+RULE_HELP_HTML = """
+<div style="font-family:'Microsoft YaHei','PingFang SC',sans-serif; color:#1f2329; font-size:13px;">
+<p style="color:#6b7280; margin:0 0 10px 0;">按沪深交易所异常波动 / 严重异常波动标准整理，用于盯盘时估算自选股距离各档触发线的位置。</p>
+
+<p style="margin:8px 0 2px 0;"><b>1. 每日偏离值</b></p>
+<p style="margin:0 0 8px 0;">单日偏离值 = 个股当日涨跌幅 − 对应分类指数当日涨跌幅。<br>
+对应指数按板块取：沪市主板—上证A股指数，深市主板—深证A指，创业板—创业板综，科创板—科创50。</p>
+
+<p style="margin:8px 0 2px 0;"><b>2. 三档规则与阈值</b></p>
+<table border="1" cellspacing="0" cellpadding="5" style="border-collapse:collapse; border-color:#e6e8ec;">
+<tr style="background-color:#f5f7fa;">
+<td><b>规则</b></td><td><b>回看窗口</b></td><td><b>向上阈值</b></td><td><b>向下阈值</b></td>
+</tr>
+<tr>
+<td>3日 异常波动</td><td>最近 3 个交易日</td>
+<td>+20%（ST +12%，创业板/科创板 +30%）</td><td>同幅向下</td>
+</tr>
+<tr>
+<td>10日 严重异动</td><td>最近 10 个交易日</td><td>+100%</td><td>−50%</td>
+</tr>
+<tr>
+<td>30日 严重异动</td><td>最近 30 个交易日</td><td>+200%</td><td>−70%</td>
+</tr>
+</table>
+<p style="margin:5px 0 8px 0;">“累计”指最近 N 个交易日偏离值之和，不是个股绝对涨幅。累计达到阈值记为“已触发”，达到阈值 80% 记为“接近”。</p>
+
+<p style="margin:8px 0 2px 0;"><b>3. 上方汇总表各列</b></p>
+<p style="margin:0 0 8px 0;">
+<b>现价</b>：最新收盘价（前复权）。<br>
+<b>3日 / 10日 / 30日累计</b>：最近 N 个交易日偏离值之和（斜杠后为该档触发阈值）。<br>
+<b>近10日异动</b>：最近 10 个交易日内按 3 日滚动窗口触发异常波动的次数；每次触发后次一交易日重新累计。同向达到 4 次（创业板/科创板 3 次）即构成严重异常波动。<br>
+<b>换手率</b>：最近 3 日日均换手率 ÷ 前 5 日日均换手率；比值 ≥ 30 倍且 3 日累计换手率 ≥ 20% 记为“异常波动（换手率）”。
+</p>
+
+<p style="margin:8px 0 2px 0;"><b>4. 下方明细表 T+1 ~ T+10 怎么算</b></p>
+<p style="margin:0 0 3px 0;">假设期间指数不涨不跌。从今天起第 k 个交易日（T+k）回看 N 日窗口，由“已发生的最近 (N−k) 天”和“未来 k 天”组成，因此触发所需涨幅为：</p>
+<p style="margin:0 0 3px 0; background-color:#f5f7fa;">需要涨幅 = 阈值 − 最近 (N−k) 个交易日偏离值之和（k ≥ N 时已实现部分按 0 计）<br>
+目标价 = 向上取整到 0.01 元（当前价 × (1 + 需要涨幅)）</p>
+<p style="margin:0 0 8px 0;">
+每格上行为目标价，下行为需要涨幅。<b>灰色</b>表示需要涨幅超过 k 个交易日内涨跌停幅度（主板 10%、创业板/科创板 20%、ST 5%）的累计上限，基本无法按期达到；<b>已满足</b>表示当前累计已够。<br>
+例：3 日规则累计 −10.30% 时，T+1 窗口里最近 2 天已实现 −2.04%，需补 +22.04%（超过 1 个涨停，灰显）；到 T+3 时窗口全由未来 3 天组成，统一需 +20%，所以 T+3~T+10 价格相同。
+</p>
+
+<p style="margin:8px 0 2px 0;"><b>5. 颜色约定</b></p>
+<p style="margin:0 0 8px 0;">红涨绿跌。状态列：红色“已触发”、橙色“接近”、绿色“正常”。</p>
+
+<p style="margin:8px 0 2px 0;"><b>6. 使用提示</b></p>
+<p style="margin:0;">目标价是按“所需偏离在第 k 天一次性兑现”折算的参考线，不是走势预测；实际指数涨跌会影响个股所需的绝对涨幅。基准指数以交易所公告为准，可在 data.py 的 INDEX 中调整。</p>
+</div>
+"""
+
+
+class RuleHelpDialog(QDialog):
+    """异动触发线计算规则说明（给用户看的口径与公式）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(APP_NAME + " · 计算规则说明")
+        self.resize(800, 620)
+        self.setModal(True)
+        head = QLabel("异动触发线 · 计算规则说明")
+        head.setObjectName("pageTitle")
+        view = QTextBrowser()
+        view.setOpenExternalLinks(False)
+        view.setHtml(RULE_HELP_HTML)
+        b_close = QPushButton("知道了")
+        b_close.setDefault(True)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(b_close)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        lay.addWidget(head)
+        lay.addWidget(view, 1)
+        lay.addLayout(btns)
+        b_close.clicked.connect(self.accept)
+
+
 class AlertTab(QWidget):
     """异动触发线：自选股汇总 + 单只股票未来 10 个交易日触发价。"""
 
@@ -279,18 +358,56 @@ class AlertTab(QWidget):
         self.status = QLabel("添加代码后点“刷新行情”。行情为前复权，已处理除权除息。")
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
+        # 口径提示条：让用户不点开说明也知道表格里每类数字是什么
+        self.banner = QLabel(
+            "口径：<b>偏离值</b> = 个股涨跌幅 − 板块指数涨跌幅；"
+            "<b>累计</b> = 最近 N 个交易日偏离值之和（斜杠后为触发阈值）；"
+            "<b>明细 T+k</b> = 假设期间指数平盘的触发价 / 需要涨幅（上行价格、下行涨幅）。"
+            "红涨绿跌，<span style='color:#9aa1ad;'>灰色价格表示按涨跌停限制 k 天内也难达到</span>；"
+            "完整算法与示例点右侧「规则说明」查看。")
+        self.banner.setObjectName("hintBanner")
+        self.banner.setWordWrap(True)
+        self.banner.setTextFormat(Qt.RichText)
         self.summary = mk_table(["代码", "名称", "现价", "今日偏离", "3日累计", "10日累计", "30日累计",
                                  "近10日异动", "换手率", "状态"])
+        # 表头悬停提示：逐列解释口径
+        for i, tip in enumerate([
+            "股票代码", "股票名称", "最新收盘价（前复权）",
+            "今日偏离值 = 个股当日涨跌幅 − 板块指数当日涨跌幅",
+            "最近 3 个交易日偏离值之和 / 触发阈值（主板 20%、ST 12%、创业板/科创板 30%）",
+            "最近 10 个交易日偏离值之和 / 触发阈值（+100%，向下 −50%）",
+            "最近 30 个交易日偏离值之和 / 触发阈值（+200%，向下 −70%）",
+            "最近 10 个交易日内按 3 日滚动窗口触发异常波动的次数（触发后次一交易日重新累计）；"
+            "同向 4 次（创业板/科创板 3 次）构成严重异常波动",
+            "最近 3 日日均换手率 ÷ 前 5 日日均换手率；≥30 倍且 3 日累计换手率 ≥20% 记为换手率异常",
+            "已触发（达阈值）/ 接近（达阈值 80%）/ 正常",
+        ]):
+            self.summary.horizontalHeaderItem(i).setToolTip(tip)
         # 让内容多的列自适应加宽，短列保持紧凑；用户仍可拖动表头手动调整
         header = self.summary.horizontalHeader()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(QHeaderView.Interactive)
-        widths = {0: 72, 1: 80, 2: 68, 3: 88, 4: 96, 5: 96, 6: 96, 7: 150, 8: 150, 9: 120}
+        widths = {0: 72, 1: 80, 2: 68, 3: 88, 4: 120, 5: 146, 6: 146, 7: 140, 8: 140, 9: 104}
         for col, w in widths.items():
             self.summary.setColumnWidth(col, w)
         header.setSectionResizeMode(7, QHeaderView.Stretch)
         header.setSectionResizeMode(8, QHeaderView.Stretch)
         self.detail = mk_table(["规则", "当前累计"] + ["T+%d" % i for i in range(1, 11)])
+        dheader = self.detail.horizontalHeader()
+        dheader.setStretchLastSection(False)
+        for col in range(self.detail.columnCount()):
+            dheader.setSectionResizeMode(col, QHeaderView.Interactive)
+        self.detail.setColumnWidth(0, 132)
+        self.detail.setColumnWidth(1, 88)
+        for col in range(2, self.detail.columnCount()):
+            dheader.setSectionResizeMode(col, QHeaderView.Stretch)
+        self.detail.horizontalHeaderItem(0).setToolTip("触发规则：3日异常波动、10日/30日严重异动")
+        self.detail.horizontalHeaderItem(1).setToolTip("当前回看窗口（3/10/30 个交易日）的偏离值累计")
+        for k in range(1, 11):
+            self.detail.horizontalHeaderItem(1 + k).setToolTip(
+                "第 %d 个交易日触发所需：上行为目标价、下行为需要涨幅。<br>"
+                "需要涨幅 = 阈值 − 最近 (N−k) 天已实现偏离；k ≥ N 时按 0 计。<br>"
+                "灰色表示需涨幅超过 %d 天内涨跌停累计上限，基本无法按期达到。" % (k, k))
         self.detail.setMinimumHeight(170)
         split = QSplitter(Qt.Vertical)
         split.setChildrenCollapsible(False)
@@ -301,9 +418,17 @@ class AlertTab(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(10)
+        b_help = QPushButton("规则说明")
+        b_help.setToolTip("查看偏离值、三档阈值和 T+1~T+10 触发价的计算方式与示例")
+        row_status = QHBoxLayout()
+        row_status.setSpacing(10)
+        row_status.addWidget(self.status, 1)
+        row_status.addWidget(b_help)
         lay.addLayout(bar)
-        lay.addWidget(self.status)
+        lay.addWidget(self.banner)
+        lay.addLayout(row_status)
         lay.addWidget(split, 1)
+        b_help.clicked.connect(lambda: RuleHelpDialog(self).exec())
         self.edit.returnPressed.connect(self.add)
         b_add.clicked.connect(self.add)
         b_del.clicked.connect(self.remove)
@@ -437,11 +562,20 @@ class AlertTab(QWidget):
             self.detail.setItem(i, 0, cell("%s %s" % (rule["label"], rule["kind"])))
             self.detail.setItem(i, 1, cell(pct(rule["cur"])))
             for k, c in enumerate(line):
+                day_txt = D.fmt_day(res["days"][k]) if k < len(res["days"]) else ""
                 if c["need"] <= 0:
-                    self.detail.setItem(i, 2 + k, cell("已满足", GRAY))
+                    it = cell("已满足", GRAY)
+                    it.setToolTip("T+%d（%s）\n当前累计已达到该档阈值，无需再涨" % (k + 1, day_txt))
+                    self.detail.setItem(i, 2 + k, it)
                     continue
+                cap = res["limit"] * (k + 1) * 100
+                if c["reach"]:
+                    reach_txt = "%d 天内累计涨停可以覆盖（单日涨跌停上限 %.0f%%）" % (k + 1, res["limit"] * 100)
+                else:
+                    reach_txt = "需涨幅超过 %d 天内涨跌停累计上限 %.0f%%，按涨跌停限制难以按期达到" % (k + 1, cap)
                 item = cell("%.2f\n%s" % (c["price"], pct(c["need"])), None if c["reach"] else GRAY)
-                item.setToolTip("T+%d %s" % (k + 1, D.fmt_day(res["days"][k])))
+                item.setToolTip("T+%d（%s）\n目标价 %.2f 元 · 需要涨幅 %s\n%s"
+                                % (k + 1, day_txt, c["price"], pct(c["need"]), reach_txt))
                 self.detail.setItem(i, 2 + k, item)
         self.detail.resizeRowsToContents()
 
