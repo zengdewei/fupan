@@ -210,14 +210,24 @@ def seat_stats(keywords, days=30):
     out = []
     for it in keywords:
         rows = list(_db().execute(
-            "SELECT day, code, net_amt FROM seat_trades"
+            "SELECT day, code, net_amt, seat_name FROM seat_trades"
             " WHERE day >= ? AND seat_name LIKE ? ORDER BY day DESC",
             (start, "%" + _like(it["kw"]) + "%")))
         uniq = {}
-        for day, code, net in rows:
+        names = {}
+        for day, code, net, name in rows:
             uniq[(day, code)] = net
+            names[name] = names.get(name, 0) + 1
+        # 席位全名（营业部全称）：取该关键词匹配到的 seat_name 里出现最多的一条
+        seat = max(names, key=names.get) if names else ""
+        if not seat:
+            row = _db().execute(
+                "SELECT seat_name FROM seat_trades WHERE seat_name LIKE ?"
+                " ORDER BY day DESC LIMIT 1",
+                ("%" + _like(it["kw"]) + "%",)).fetchone()
+            seat = row[0] if row else ""
         chgs = [c for c in (next_day_change(day, code) for day, code in uniq) if c is not None]
-        out.append({"kw": it["kw"], "note": it.get("note", ""), "count": len(uniq),
+        out.append({"kw": it["kw"], "seat": seat, "note": it.get("note", ""), "count": len(uniq),
                     "net": sum(uniq.values()),
                     "next_chg": sum(chgs) / len(chgs) if chgs else None,
                     "last": rows[0][0] if rows else ""})

@@ -213,13 +213,20 @@ QTableWidget {
 QTableWidget::item {
     padding: 6px 8px;
     border: none;
-    border-bottom: 1px solid #f1f3f6;
+    border-right: 1px solid #eaedf1;
+    border-bottom: 1px solid #eef0f3;
+}
+/* 选中行高亮（显式规则，避免被 ::item 定制样式覆盖） */
+QTableWidget::item:selected {
+    background: #e8f0fe;
+    color: #1f2329;
 }
 QHeaderView::section {
     background: #f7f8fa;
     color: #5f6672;
     border: none;
-    border-bottom: 1px solid #e6e8ec;
+    border-right: 1px solid #e6e8ec;
+    border-bottom: 1px solid #dfe3e9;
     padding: 8px;
     font-weight: 600;
     font-size: 12px;
@@ -227,6 +234,17 @@ QHeaderView::section {
 QTableCornerButton::section {
     background: #f7f8fa;
     border: none;
+}
+/* 紧凑表格：缩小单元格纵向内边距，行高更矮、同屏更多行 */
+QTableWidget#compact::item {
+    padding: 3px 8px;
+}
+QTableWidget#compact::item:selected {
+    background: #e8f0fe;
+    color: #1f2329;
+}
+QTableWidget#compact QHeaderView::section {
+    padding: 6px 8px;
 }
 
 /* ---------- 列表 ---------- */

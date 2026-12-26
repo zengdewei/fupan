@@ -240,11 +240,13 @@ def mk_table(headers):
     return t
 
 
-def cell(text, color=None, align=Qt.AlignCenter):
+def cell(text, color=None, align=Qt.AlignCenter, tip=None):
     c = QTableWidgetItem(str(text))
     c.setTextAlignment(align | Qt.AlignVCenter)
     if color:
         c.setForeground(color)
+    if tip is not None:
+        c.setToolTip(str(tip))
     return c
 
 
@@ -2043,13 +2045,11 @@ class SeatTab(QWidget):
         self.qthread = None           # 档案与明细计算线程（含次日涨幅）
         self.day = self._init_day()
         self.selected_kw = None
+        self.selected_name = None     # 选中席位的显示名（营业部全名）
         self.hits, self.stats, self.hist = [], [], []
 
-        head = QLabel("席位追踪")
-        head.setObjectName("pageTitle")
-        self.status = QLabel(self.HINT)
+        self.status = QLabel("")
         self.status.setObjectName("muted")
-        self.status.setWordWrap(True)
 
         b_prev, b_next = QPushButton("◀ 上一交易日"), QPushButton("下一交易日 ▶")
         self.day_label = QLabel()
@@ -2074,42 +2074,87 @@ class SeatTab(QWidget):
         bar.addWidget(b_seats)
         bar.addWidget(self.b_ai)
         bar.addStretch()
+        hint = QLabel("收盘后点一次「刷新」入库，历史查询走本地")
+        hint.setObjectName("muted")
+        bar.addWidget(hint)
 
-        self.archive = mk_table(["追踪席位", "备注", "近30日上榜", "累计净买(万)", "平均次日涨幅", "最近上榜"])
+        self.archive = mk_table(["追踪席位", "近30日上榜", "累计净买(万)", "平均次日涨幅", "最近上榜", "备注"])
         self.hits_tb = mk_table(["席位", "股票", "买入(万)", "卖出(万)", "净额(万)", "当日涨跌", "上榜原因"])
         self.detail = mk_table(["日期", "股票", "买入(万)", "卖出(万)", "净额(万)", "当日涨跌", "次日涨跌", "上榜原因"])
-        self.detail_label = QLabel("选中席位近期明细（点击左侧席位行切换）")
+        self.detail_label = QLabel("选中席位近期明细（点击上方席位行切换）")
         self.detail_label.setObjectName("muted")
+
+        # 紧凑表格：缩小单元格纵向内边距（行高保持全局 30px）
+        for _t in (self.archive, self.hits_tb, self.detail):
+            _t.setObjectName("compact")
+
+        # —— 列宽策略：关键列（日期/席位/股票/最近上榜）给足宽度不截断；
+        #    数字列右对齐、贴合内容；长文本列（备注/上榜原因）弹性填充剩余 ——
+        # 席位档案（备注移到末尾作弹性列，主键+指标列紧凑居中）
+        _ah = self.archive.horizontalHeader()
+        _ah.setStretchLastSection(False)
+        _ah.setSectionResizeMode(QHeaderView.Interactive)
+        for col, w in {0: 224, 1: 90, 2: 120, 3: 120, 4: 100, 5: 160}.items():
+            self.archive.setColumnWidth(col, w)
+        _ah.setSectionResizeMode(5, QHeaderView.Stretch)   # 备注列弹性
+        # 当日动向：席位显示营业部全名（与席位档案一致），股票固定宽；上榜原因弹性
+        _hh = self.hits_tb.horizontalHeader()
+        _hh.setStretchLastSection(False)
+        _hh.setSectionResizeMode(QHeaderView.Interactive)
+        for col, w in {0: 224, 1: 138, 2: 88, 3: 88, 4: 92, 5: 84, 6: 150}.items():
+            self.hits_tb.setColumnWidth(col, w)
+        _hh.setSectionResizeMode(6, QHeaderView.Stretch)   # 上榜原因弹性
+        # 近期明细：日期/股票给足宽度完整展示；上榜原因弹性
+        _dh = self.detail.horizontalHeader()
+        _dh.setStretchLastSection(False)
+        _dh.setSectionResizeMode(QHeaderView.Interactive)
+        for col, w in {0: 112, 1: 140, 2: 88, 3: 88, 4: 92, 5: 84, 6: 84, 7: 150}.items():
+            self.detail.setColumnWidth(col, w)
+        _dh.setSectionResizeMode(7, QHeaderView.Stretch)   # 上榜原因弹性
+
+        # 席位档案至少完整显示 5 行（行高 30px + 表头）
+        self.archive.setMinimumHeight(30 * 5 + 40)
+
+        # 表头提示：说明各列口径，悬浮可查
+        for tb, tips in (
+            (self.archive, ["席位简称", "近 30 个交易日上榜次数", "近 30 日累计净买入（万元）",
+                            "上榜次日平均涨跌幅", "最近一次上榜日期", "席位全称 / 备注"]),
+            (self.hits_tb, ["席位简称", "股票（代码 名称）", "当日买入（万元）", "当日卖出（万元）",
+                            "净买入（万元）", "当日涨跌幅", "上榜原因"]),
+            (self.detail, ["交易日", "股票（代码 名称）", "买入（万元）", "卖出（万元）",
+                           "净买入（万元）", "当日涨跌幅", "次日涨跌幅", "上榜原因"]),
+        ):
+            for i, tip in enumerate(tips):
+                tb.horizontalHeaderItem(i).setToolTip(tip)
 
         cap1 = QLabel("席位档案（近 30 日）")
         cap1.setObjectName("muted")
-        left = QVBoxLayout()
-        left.setSpacing(6)
-        left.addWidget(cap1)
-        left.addWidget(self.archive, 1)
-        left_w = QWidget()
-        left_w.setLayout(left)
+        top = QVBoxLayout()
+        top.setSpacing(6)
+        top.addWidget(cap1)
+        top.addWidget(self.archive, 1)
+        top_w = QWidget()
+        top_w.setLayout(top)
         cap2 = QLabel("当日动向（追踪席位）")
         cap2.setObjectName("muted")
-        right = QVBoxLayout()
-        right.setSpacing(6)
-        right.addWidget(cap2)
-        right.addWidget(self.hits_tb, 1)
-        right.addWidget(self.detail_label)
-        right.addWidget(self.detail, 1)
-        right_w = QWidget()
-        right_w.setLayout(right)
-        split = QSplitter(Qt.Horizontal)
+        bottom = QVBoxLayout()
+        bottom.setSpacing(6)
+        bottom.addWidget(cap2)
+        bottom.addWidget(self.hits_tb, 1)
+        bottom.addWidget(self.detail_label)
+        bottom.addWidget(self.detail, 1)
+        bottom_w = QWidget()
+        bottom_w.setLayout(bottom)
+        split = QSplitter(Qt.Vertical)
         split.setChildrenCollapsible(False)
-        split.addWidget(left_w)
-        split.addWidget(right_w)
+        split.addWidget(top_w)
+        split.addWidget(bottom_w)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 5)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(10)
-        lay.addWidget(head)
+        lay.setContentsMargins(12, 8, 12, 12)
+        lay.setSpacing(6)
         lay.addLayout(bar)
         lay.addWidget(self.status)
         lay.addWidget(split, 1)
@@ -2124,6 +2169,11 @@ class SeatTab(QWidget):
 
         self.paint()
         self.requery()
+
+    def _set_status(self, text):
+        """状态提示：空文本时隐藏不占位，非空时显示。"""
+        self.status.setText(text)
+        self.status.setVisible(bool(text))
 
     def _init_day(self):
         """初始日期：优先最近已抓取的交易日；否则今天（非交易日时向前取最近交易日）。"""
@@ -2151,48 +2201,68 @@ class SeatTab(QWidget):
             i = self.hits_tb.rowCount()
             self.hits_tb.insertRow(i)
             chg = h["chg"] or 0.0
-            self.hits_tb.setItem(i, 0, cell(h["seat"], None, Qt.AlignLeft | Qt.AlignVCenter))
-            self.hits_tb.setItem(i, 1, cell("%s %s" % (h["code"], h["name"]), None, Qt.AlignLeft | Qt.AlignVCenter))
-            self.hits_tb.setItem(i, 2, cell(_wan(h["buy"])))
-            self.hits_tb.setItem(i, 3, cell(_wan(h["sell"])))
-            self.hits_tb.setItem(i, 4, cell(_wan(h["net"]), RED if h["net"] > 0 else (GREEN if h["net"] < 0 else GRAY)))
-            self.hits_tb.setItem(i, 5, cell("%+.1f%%" % chg, RED if chg > 0 else (GREEN if chg < 0 else GRAY)))
-            self.hits_tb.setItem(i, 6, cell(h["why"], None, Qt.AlignLeft | Qt.AlignVCenter))
+            self.hits_tb.setItem(i, 0, cell(h["seat"], None, Qt.AlignLeft | Qt.AlignVCenter, tip=h["seat"]))
+            self.hits_tb.setItem(i, 1, cell("%s %s" % (h["code"], h["name"]), None, Qt.AlignLeft | Qt.AlignVCenter,
+                                            tip="%s %s" % (h["code"], h["name"])))
+            self.hits_tb.setItem(i, 2, cell(_wan(h["buy"]), None, Qt.AlignRight | Qt.AlignVCenter))
+            self.hits_tb.setItem(i, 3, cell(_wan(h["sell"]), None, Qt.AlignRight | Qt.AlignVCenter))
+            self.hits_tb.setItem(i, 4, cell(_wan(h["net"]), RED if h["net"] > 0 else (GREEN if h["net"] < 0 else GRAY),
+                                            Qt.AlignRight | Qt.AlignVCenter))
+            self.hits_tb.setItem(i, 5, cell("%+.1f%%" % chg, RED if chg > 0 else (GREEN if chg < 0 else GRAY),
+                                            Qt.AlignRight | Qt.AlignVCenter))
+            self.hits_tb.setItem(i, 6, cell(h["why"], None, Qt.AlignLeft | Qt.AlignVCenter, tip=h["why"]))
 
     def _paint_archive(self):
         self.archive.setRowCount(0)
+        sel_row = -1
         for s in self.stats:
             i = self.archive.rowCount()
             self.archive.insertRow(i)
             chg = s["next_chg"] or 0.0
-            self.archive.setItem(i, 0, cell(s["kw"], None, Qt.AlignLeft | Qt.AlignVCenter))
-            self.archive.setItem(i, 1, cell(s["note"], None, Qt.AlignLeft | Qt.AlignVCenter))
-            self.archive.setItem(i, 2, cell(s["count"]))
-            self.archive.setItem(i, 3, cell(_wan(s["net"]), RED if s["net"] > 0 else (GREEN if s["net"] < 0 else GRAY)))
-            self.archive.setItem(i, 4, cell("%+.1f%%" % chg if s["next_chg"] is not None else "—",
-                                            RED if chg > 0 else (GREEN if chg < 0 else GRAY)))
-            self.archive.setItem(i, 5, cell(s["last"] or "—"))
+            full = s.get("seat") or s.get("note") or s["kw"]
+            it = cell(full, None, Qt.AlignLeft | Qt.AlignVCenter, tip=full)
+            it.setData(Qt.UserRole, s["kw"])
+            self.archive.setItem(i, 0, it)
+            if self.selected_kw and s["kw"] == self.selected_kw:
+                sel_row = i
+            self.archive.setItem(i, 1, cell(s["count"], None, Qt.AlignRight | Qt.AlignVCenter))
+            self.archive.setItem(i, 2, cell(_wan(s["net"]), RED if s["net"] > 0 else (GREEN if s["net"] < 0 else GRAY),
+                                            Qt.AlignRight | Qt.AlignVCenter))
+            self.archive.setItem(i, 3, cell("%+.1f%%" % chg if s["next_chg"] is not None else "—",
+                                            RED if chg > 0 else (GREEN if chg < 0 else GRAY),
+                                            Qt.AlignRight | Qt.AlignVCenter))
+            self.archive.setItem(i, 4, cell(s["last"] or "—"))
+            self.archive.setItem(i, 5, cell(s["note"], None, Qt.AlignLeft | Qt.AlignVCenter, tip=s["note"]))
+        # 重建行会清掉选中状态：按当前选中席位恢复高亮
+        if sel_row >= 0:
+            self.archive.selectRow(sel_row)
+        else:
+            self.archive.clearSelection()
 
     def _paint_detail(self):
         self.detail.setRowCount(0)
         if not self.selected_kw:
-            self.detail_label.setText("选中席位近期明细（点击左侧席位行切换）")
+            self.detail_label.setText("选中席位近期明细（点击上方席位行切换）")
             return
-        self.detail_label.setText("「%s」近期明细（最新 %d 条）" % (self.selected_kw, len(self.hist)))
+        self.detail_label.setText("「%s」近期明细（最新 %d 条）" % (self.selected_name or self.selected_kw, len(self.hist)))
         for h in self.hist:
             i = self.detail.rowCount()
             self.detail.insertRow(i)
             chg = h["chg"] or 0.0
             nxt = h["next_chg"]
             self.detail.setItem(i, 0, cell(h["day"]))
-            self.detail.setItem(i, 1, cell("%s %s" % (h["code"], h["name"]), None, Qt.AlignLeft | Qt.AlignVCenter))
-            self.detail.setItem(i, 2, cell(_wan(h["buy"])))
-            self.detail.setItem(i, 3, cell(_wan(h["sell"])))
-            self.detail.setItem(i, 4, cell(_wan(h["net"]), RED if h["net"] > 0 else (GREEN if h["net"] < 0 else GRAY)))
-            self.detail.setItem(i, 5, cell("%+.1f%%" % chg, RED if chg > 0 else (GREEN if chg < 0 else GRAY)))
+            self.detail.setItem(i, 1, cell("%s %s" % (h["code"], h["name"]), None, Qt.AlignLeft | Qt.AlignVCenter,
+                                           tip="%s %s" % (h["code"], h["name"])))
+            self.detail.setItem(i, 2, cell(_wan(h["buy"]), None, Qt.AlignRight | Qt.AlignVCenter))
+            self.detail.setItem(i, 3, cell(_wan(h["sell"]), None, Qt.AlignRight | Qt.AlignVCenter))
+            self.detail.setItem(i, 4, cell(_wan(h["net"]), RED if h["net"] > 0 else (GREEN if h["net"] < 0 else GRAY),
+                                            Qt.AlignRight | Qt.AlignVCenter))
+            self.detail.setItem(i, 5, cell("%+.1f%%" % chg, RED if chg > 0 else (GREEN if chg < 0 else GRAY),
+                                            Qt.AlignRight | Qt.AlignVCenter))
             self.detail.setItem(i, 6, cell("%+.1f%%" % nxt if nxt is not None else "—",
-                                           RED if (nxt or 0) > 0 else (GREEN if (nxt or 0) < 0 else GRAY)))
-            self.detail.setItem(i, 7, cell(h["why"], None, Qt.AlignLeft | Qt.AlignVCenter))
+                                           RED if (nxt or 0) > 0 else (GREEN if (nxt or 0) < 0 else GRAY),
+                                           Qt.AlignRight | Qt.AlignVCenter))
+            self.detail.setItem(i, 7, cell(h["why"], None, Qt.AlignLeft | Qt.AlignVCenter, tip=h["why"]))
 
     # ---------- 交互 ----------
 
@@ -2212,13 +2282,15 @@ class SeatTab(QWidget):
         item = self.archive.item(row, 0)
         if not item:
             return
-        self.selected_kw = item.text()
+        self.selected_kw = item.data(Qt.UserRole) or item.text()
+        self.selected_name = item.text()
         self.requery()
 
     def manage_seats(self):
         dlg = SeatsDialog(self)
         if dlg.exec() == QDialog.Accepted:
             self.selected_kw = None
+            self.selected_name = None
             self.paint()
             self.requery()
 
@@ -2234,10 +2306,10 @@ class SeatTab(QWidget):
             self.day = SE.prev_day(today.isoformat(), holidays)
             self.paint()
         if SE.day_summary(self.day):
-            self.status.setText("%s 的数据已在本地（每个交易日只抓一次）。" % self.day)
+            self._set_status("%s 的数据已在本地（每个交易日只抓一次）。" % self.day)
             return
         day = self.day
-        self.status.setText("正在获取 %s 的席位数据…" % day)
+        self._set_status("正在获取 %s 的席位数据…" % day)
         self.thread = Worker(lambda: SE.fetch_day(day))
         self.thread.done.connect(self.on_done)
         self.thread.fail.connect(self.on_fail)
@@ -2245,18 +2317,18 @@ class SeatTab(QWidget):
 
     def on_done(self, day):
         self.thread = None
-        self.status.setText("已记录 %s 的席位数据。" % day)
+        self._set_status("已记录 %s 的席位数据。" % day)
         self.paint()
         self.requery()
 
     def on_fail(self, msg):
         self.thread = None
-        self.status.setText("获取失败：%s" % msg)
+        self._set_status("获取失败：%s" % msg)
 
     def backfill(self):
         if self.thread:
             return
-        self.status.setText("正在回补近 20 个交易日的席位数据，约需 1~2 分钟…")
+        self._set_status("正在回补近 20 个交易日的席位数据，约需 1~2 分钟…")
         self.thread = Worker(lambda: SE.backfill(20))
         self.thread.done.connect(self._back_done)
         self.thread.fail.connect(self.on_fail)
@@ -2264,8 +2336,8 @@ class SeatTab(QWidget):
 
     def _back_done(self, n):
         self.thread = None
-        self.status.setText("回补完成，本次新抓取 %d 个交易日。" % n if n
-                            else "近 20 个交易日数据已齐全，无需回补。")
+        self._set_status("回补完成，本次新抓取 %d 个交易日。" % n if n
+                         else "近 20 个交易日数据已齐全，无需回补。")
         self.paint()
         self.requery()
 
@@ -2278,7 +2350,7 @@ class SeatTab(QWidget):
         kw = self.selected_kw
         seats = SE.load_seats()
         if SE.fetched_days():
-            self.status.setText(self.BUSY_Q)
+            self._set_status(self.BUSY_Q)
         self.qthread = Worker(lambda: {"stats": SE.seat_stats(seats),
                                        "hist": SE.seat_history(kw) if kw else []})
         self.qthread.done.connect(self._q_done)
@@ -2291,11 +2363,11 @@ class SeatTab(QWidget):
         self._paint_archive()
         self._paint_detail()
         if self.status.text() == self.BUSY_Q and not self.thread:
-            self.status.setText("")
+            self._set_status("")
 
     def _q_fail(self, msg):
         self.qthread = None
-        self.status.setText("席位档案计算失败：%s" % msg)
+        self._set_status("席位档案计算失败：%s" % msg)
 
     # ---------- AI 小结 ----------
 
@@ -2305,7 +2377,7 @@ class SeatTab(QWidget):
             return
         day, hits, stats = self.day, self.hits, self.stats
         self.b_ai.setEnabled(False)
-        self.status.setText("正在生成 %s 的席位小结，请稍候…" % day)
+        self._set_status("正在生成 %s 的席位小结，请稍候…" % day)
         self.thread = Worker(lambda: AI.seat_brief(day, hits, stats))
         self.thread.done.connect(self._brief_done)
         self.thread.fail.connect(self._brief_fail)
@@ -2314,11 +2386,11 @@ class SeatTab(QWidget):
     def _brief_end(self):
         self.thread = None
         self.b_ai.setEnabled(bool(self.hits))
-        self.status.setText("")
+        self._set_status("")
 
     def _brief_fail(self, msg):
         self._brief_end()
-        self.status.setText("生成失败：%s" % msg)
+        self._set_status("生成失败：%s" % msg)
 
     def _brief_done(self, text):
         self._brief_end()
