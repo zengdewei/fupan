@@ -9,6 +9,7 @@ import settings as ST
 
 # 写入当日笔记时使用的章节标题（同名章节会被替换，所以标题保持固定）
 MARKET_HEADING = "## 市场情绪小结（AI 生成）"
+SEAT_HEADING = "## 席位动向小结（AI 生成）"
 SUMMARY_HEADING = "## 内容总结（AI 生成）"
 
 # 送给模型的文本长度上限（字符），太长时提示用户只选中一部分
@@ -24,6 +25,18 @@ MARKET_SYSTEM = """你是一名 A 股短线交易复盘助手，任务是根据�
    - **数据解读**：结合涨跌家数、涨停/跌停/炸板、连板高度、成交额，并与上一交易日对比（如提供）
    - **主线方向**：根据涨停个股的行业分布归纳
    - **明日关注**：明天需要重点观察的信号（如炸板率、连板高度能否延续）
+4. 只做复盘描述，不对任何个股给出买卖建议，也不要输出多余的开场白。"""
+
+SEAT_SYSTEM = """你是一名 A 股短线交易复盘助手，任务是根据给定的龙虎榜席位数据，撰写每日复盘中的“席位动向小结”。
+
+要求：
+1. 只依据给出的数据，不要编造数据里没有的席位、个股或数字。
+2. 使用简体中文，输出 Markdown 无序列表，总长度 200~350 字，不要输出标题。
+3. 按以下四个要点输出，每个要点一条：
+   - **席位态度**：追踪席位整体是进攻（明显净买入）、撤退（明显净卖出）还是分歧（方向不一致），一句话说明
+   - **重点动向**：点出净买入或净卖出金额最大的 1~2 笔操作（席位 + 个股）
+   - **连续性**：结合近 30 日档案（上榜次数、累计净买、平均次日涨幅），指出哪些席位在持续做多或转向
+   - **明日观察**：结合席位动向给出明天需要观察的信号
 4. 只做复盘描述，不对任何个股给出买卖建议，也不要输出多余的开场白。"""
 
 POLISH_SYSTEM = """你是一名中文写作润色助手。请润色用户给出的文字：
@@ -83,6 +96,33 @@ def market_brief(r, prev=None):
     if not text:
         raise ValueError("模型没有返回内容，请重试")
     return "*基于 %s 的市场数据，由 AI 生成，仅供参考。*\n\n%s" % (r["day"], text)
+
+
+def seat_data(day, hits, stats):
+    """把某天追踪席位的操作与近 30 日档案整理成给模型看的文本。"""
+    lines = ["【%s 追踪席位当日操作】" % day]
+    for h in hits:
+        chg = "无数据" if h.get("chg") is None else "%+.1f%%" % h["chg"]
+        lines.append("%s：%s %s，买 %.0f 万 / 卖 %.0f 万，净 %+.0f 万，当日涨跌 %s"
+                     % (h["seat"], h["code"], h["name"], h["buy"] / 1e4, h["sell"] / 1e4,
+                        h["net"] / 1e4, chg))
+    if stats:
+        lines.append("")
+        lines.append("【追踪席位近 30 日档案】")
+        for s in stats:
+            chg = "无数据" if s.get("next_chg") is None else "%+.1f%%" % s["next_chg"]
+            lines.append("%s：上榜 %d 次，累计净买 %+.0f 万，平均次日涨幅 %s，最近上榜 %s"
+                         % (s["kw"], s["count"], s["net"] / 1e4, chg, s["last"] or "无"))
+    return "\n".join(lines)
+
+
+def seat_brief(day, hits, stats):
+    """生成席位动向小结正文。失败时抛出带中文说明的 ValueError。"""
+    text = _strip_heading(ST.chat([{"role": "user", "content": seat_data(day, hits, stats)}],
+                                  system=SEAT_SYSTEM, temperature=0.5))
+    if not text:
+        raise ValueError("模型没有返回内容，请重试")
+    return "*基于 %s 的席位数据，由 AI 生成，仅供参考。*\n\n%s" % (day, text)
 
 
 def polish(text):

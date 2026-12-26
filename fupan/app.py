@@ -13,7 +13,8 @@ from PySide6.QtCore import QDate, QDir, QEvent, QFileInfo, QModelIndex, QSortFil
 from PySide6.QtGui import QColor, QCursor, QDesktopServices, QFont, QImageReader, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDoubleSpinBox, QFileDialog, QFileSystemModel,
-    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
+    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter,
     QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QTreeView, QVBoxLayout, QWidget)
 from PySide6.QtPdf import QPdfDocument
@@ -27,6 +28,7 @@ import ai as AI
 import files as F
 import journal as J
 import rules as R
+import seats as SE
 import sentiment as S
 import settings as ST
 import trades as T
@@ -246,6 +248,11 @@ def cell(text, color=None, align=Qt.AlignCenter):
     return c
 
 
+def _wan(v):
+    """金额（元）显示为万元，保留 1 位小数。"""
+    return "%.1f" % (v / 1e4)
+
+
 def state_text(res):
     if res["triggered"]:
         return "已触发：" + "、".join(res["triggered"]), RED
@@ -257,8 +264,9 @@ RULE_HELP_HTML = """
 <div style="font-family:'Microsoft YaHei','PingFang SC',sans-serif; color:#1f2329; font-size:13px;">
 <p style="color:#6b7280; margin:0 0 10px 0;">按沪深交易所异常波动 / 严重异常波动标准整理，用于盯盘时估算自选股距离各档触发线的位置。</p>
 
-<p style="margin:8px 0 2px 0;"><b>1. 每日偏离值</b></p>
-<p style="margin:0 0 8px 0;">单日偏离值 = 个股当日涨跌幅 − 对应分类指数当日涨跌幅。<br>
+<p style="margin:8px 0 2px 0;"><b>1. 偏离值累计的口径（交易所现行区间法）</b></p>
+<p style="margin:0 0 8px 0;">偏离值累计 = 个股区间涨跌幅 − 对应分类指数区间涨跌幅，即（期末收盘价÷期初前收盘价 − 1）−（指数期末÷指数期初 − 1）。<br>
+期初为窗口首日的前一交易日收盘；区间法是复利口径，连续 7 个涨停累计约 +95%，而非逐日相加的 +70%。<br>
 对应指数按板块取：沪市主板—上证A股指数，深市主板—深证A指，创业板—创业板综，科创板—科创50。</p>
 
 <p style="margin:8px 0 2px 0;"><b>2. 三档规则与阈值</b></p>
@@ -277,23 +285,23 @@ RULE_HELP_HTML = """
 <td>30日 严重异动</td><td>最近 30 个交易日</td><td>+200%</td><td>−70%</td>
 </tr>
 </table>
-<p style="margin:5px 0 8px 0;">“累计”指最近 N 个交易日偏离值之和，不是个股绝对涨幅。累计达到阈值记为“已触发”，达到阈值 80% 记为“接近”。</p>
+<p style="margin:5px 0 8px 0;">“累计”是区间口径（复利），等于个股区间涨幅减指数区间涨幅，不是逐日涨幅简单相加。累计达到阈值记为“已触发”，达到阈值 80% 记为“接近”。</p>
 
 <p style="margin:8px 0 2px 0;"><b>3. 上方汇总表各列</b></p>
 <p style="margin:0 0 8px 0;">
 <b>现价</b>：最新收盘价（前复权）。<br>
-<b>3日 / 10日 / 30日累计</b>：最近 N 个交易日偏离值之和（斜杠后为该档触发阈值）。<br>
-<b>近10日异动</b>：最近 10 个交易日内按 3 日滚动窗口触发异常波动的次数；每次触发后次一交易日重新累计。同向达到 4 次（创业板/科创板 3 次）即构成严重异常波动。<br>
+<b>3日 / 10日 / 30日累计</b>：最近 N 个交易日的偏离值累计，区间法（斜杠后为该档触发阈值）。<br>
+<b>近10日异动</b>：最近 10 个交易日内按 1~3 日滚动窗口触发异常波动的次数；每次触发后次一交易日重新累计。同向达到 4 次（创业板/科创板 3 次）即构成严重异常波动。<br>
 <b>换手率</b>：最近 3 日日均换手率 ÷ 前 5 日日均换手率；比值 ≥ 30 倍且 3 日累计换手率 ≥ 20% 记为“异常波动（换手率）”。
 </p>
 
 <p style="margin:8px 0 2px 0;"><b>4. 下方明细表 T+1 ~ T+10 怎么算</b></p>
-<p style="margin:0 0 3px 0;">假设期间指数不涨不跌。从今天起第 k 个交易日（T+k）回看 N 日窗口，由“已发生的最近 (N−k) 天”和“未来 k 天”组成，因此触发所需涨幅为：</p>
-<p style="margin:0 0 3px 0; background-color:#f5f7fa;">需要涨幅 = 阈值 − 最近 (N−k) 个交易日偏离值之和（k ≥ N 时已实现部分按 0 计）<br>
-目标价 = 向上取整到 0.01 元（当前价 × (1 + 需要涨幅)）</p>
+<p style="margin:0 0 3px 0;">假设期间指数不涨不跌。从今天起第 k 个交易日（T+k）回看 N 日窗口，由“已发生的最近 (N−k) 天”和“未来 k 天”组成，窗口期初前收盘为 (N−k) 天前的收盘价：</p>
+<p style="margin:0 0 3px 0; background-color:#f5f7fa;">目标价 = (N−k) 天前收盘价 × (1 + 阈值)（k ≥ N 时窗口全部在未来，按当前价 × (1 + 阈值) 计）<br>
+需要涨幅 = 目标价 ÷ 当前价 − 1</p>
 <p style="margin:0 0 8px 0;">
-每格上行为目标价，下行为需要涨幅。<b>灰色</b>表示需要涨幅超过 k 个交易日内涨跌停幅度（主板 10%、创业板/科创板 20%、ST 5%）的累计上限，基本无法按期达到；<b>已满足</b>表示当前累计已够。<br>
-例：3 日规则累计 −10.30% 时，T+1 窗口里最近 2 天已实现 −2.04%，需补 +22.04%（超过 1 个涨停，灰显）；到 T+3 时窗口全由未来 3 天组成，统一需 +20%，所以 T+3~T+10 价格相同。
+每格上行为目标价，下行为需要涨幅。<b>灰色</b>表示需要涨幅超过 k 个交易日内涨跌停幅度（主板 10%、创业板/科创板 20%、ST 5%）的累计上限，基本无法按期达到；<b>已满足</b>表示即使不涨，滚动后的窗口也已达阈值。<br>
+例：3 日规则、现价 11 元、最近 3 日累计已 +21%：T+1 窗口由最近 2 天和明天组成，期初前收盘为 2 天前收盘价，设 10 元，则目标价 12 元、还需涨 9.1%；到 T+3 窗口全由未来 3 天组成，目标价统一为 13.2 元（11 × 1.2）。
 </p>
 
 <p style="margin:8px 0 2px 0;"><b>5. 颜色约定</b></p>
@@ -360,8 +368,8 @@ class AlertTab(QWidget):
         self.status.setWordWrap(True)
         # 口径提示条：让用户不点开说明也知道表格里每类数字是什么
         self.banner = QLabel(
-            "口径：<b>偏离值</b> = 个股涨跌幅 − 板块指数涨跌幅；"
-            "<b>累计</b> = 最近 N 个交易日偏离值之和（斜杠后为触发阈值）；"
+            "口径：<b>偏离值累计</b> = 个股区间涨跌幅 − 指数区间涨跌幅（交易所现行区间法，复利口径）；"
+            "<b>累计</b> = 最近 N 个交易日的偏离值累计（斜杠后为触发阈值）；"
             "<b>明细 T+k</b> = 假设期间指数平盘的触发价 / 需要涨幅（上行价格、下行涨幅）。"
             "红涨绿跌，<span style='color:#9aa1ad;'>灰色价格表示按涨跌停限制 k 天内也难达到</span>；"
             "完整算法与示例点右侧「规则说明」查看。")
@@ -374,10 +382,10 @@ class AlertTab(QWidget):
         for i, tip in enumerate([
             "股票代码", "股票名称", "最新收盘价（前复权）",
             "今日偏离值 = 个股当日涨跌幅 − 板块指数当日涨跌幅",
-            "最近 3 个交易日偏离值之和 / 触发阈值（主板 20%、ST 12%、创业板/科创板 30%）",
-            "最近 10 个交易日偏离值之和 / 触发阈值（+100%，向下 −50%）",
-            "最近 30 个交易日偏离值之和 / 触发阈值（+200%，向下 −70%）",
-            "最近 10 个交易日内按 3 日滚动窗口触发异常波动的次数（触发后次一交易日重新累计）；"
+            "最近 3 个交易日偏离值累计（区间法）/ 触发阈值（主板 20%、ST 12%、创业板/科创板 30%）",
+            "最近 10 个交易日偏离值累计（区间法）/ 触发阈值（+100%，向下 −50%）",
+            "最近 30 个交易日偏离值累计（区间法）/ 触发阈值（+200%，向下 −70%）",
+            "最近 10 个交易日内按 1~3 日滚动窗口触发异常波动的次数（触发后次一交易日重新累计）；"
             "同向 4 次（创业板/科创板 3 次）构成严重异常波动",
             "最近 3 日日均换手率 ÷ 前 5 日日均换手率；≥30 倍且 3 日累计换手率 ≥20% 记为换手率异常",
             "已触发（达阈值）/ 接近（达阈值 80%）/ 正常",
@@ -406,7 +414,7 @@ class AlertTab(QWidget):
         for k in range(1, 11):
             self.detail.horizontalHeaderItem(1 + k).setToolTip(
                 "第 %d 个交易日触发所需：上行为目标价、下行为需要涨幅。<br>"
-                "需要涨幅 = 阈值 − 最近 (N−k) 天已实现偏离；k ≥ N 时按 0 计。<br>"
+                "目标价 = (N−k) 天前收盘价 × (1+阈值)（k ≥ N 时按当前价 × (1+阈值)）。<br>"
                 "灰色表示需涨幅超过 %d 天内涨跌停累计上限，基本无法按期达到。" % (k, k))
         self.detail.setMinimumHeight(170)
         split = QSplitter(Qt.Vertical)
@@ -1956,6 +1964,373 @@ class MarketTab(QWidget):
             self.write_note(day, dlg.text())
 
 
+class SeatsDialog(QDialog):
+    """管理追踪席位关键词：名单存 data/seats.json，按「包含」匹配席位名称。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle(APP_NAME + " · 管理席位")
+        self.resize(480, 400)
+        self.setModal(True)
+        self.seats = SE.load_seats()
+        note = QLabel("关键词按「包含」匹配席位名称（如「机构专用」可匹配所有机构席位）；"
+                      "新增后点「回补历史」可为新席位补最近 20 个交易日的数据。")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        self.listw = QListWidget()
+        self.input = QLineEdit()
+        self.input.setPlaceholderText("输入席位关键词，如：上塘路 / 机构专用 / 深股通")
+        b_add, b_del = QPushButton("添加"), QPushButton("删除选中")
+        b_ok = QPushButton("确定")
+        b_ok.setObjectName("primary")
+        b_ok.setDefault(True)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self.input, 1)
+        row.addWidget(b_add)
+        row.addWidget(b_del)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(b_ok)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 18, 18, 18)
+        lay.setSpacing(10)
+        lay.addWidget(note)
+        lay.addWidget(self.listw, 1)
+        lay.addLayout(row)
+        lay.addLayout(btns)
+        b_add.clicked.connect(self._add)
+        b_del.clicked.connect(self._del)
+        b_ok.clicked.connect(self.accept)
+        self._reload()
+
+    def _reload(self):
+        self.listw.clear()
+        for it in self.seats:
+            text = "%s（%s）" % (it["kw"], it["note"]) if it.get("note") else it["kw"]
+            self.listw.addItem(QListWidgetItem(text))
+
+    def _add(self):
+        kw = self.input.text().strip()
+        if kw and all(x["kw"] != kw for x in self.seats):
+            self.seats.append({"kw": kw, "note": ""})
+            self._reload()
+        self.input.clear()
+
+    def _del(self):
+        r = self.listw.currentRow()
+        if 0 <= r < len(self.seats):
+            self.seats.pop(r)
+            self._reload()
+
+    def accept(self):
+        SE.save_seats(self.seats)
+        super().accept()
+
+
+class SeatTab(QWidget):
+    """席位追踪：追踪席位当日动向、席位档案与单席位历史明细。"""
+
+    HINT = ("每个交易日收盘后点一次「刷新」，当天席位数据存入本机数据库；"
+            "历史查询全部走本地，不再发网络请求。")
+    BUSY_Q = "正在计算席位档案与明细…"
+
+    def __init__(self):
+        super().__init__()
+        self.go_settings = None
+        self.write_note = None        # 写当日笔记，由主窗口注入
+        self.thread = None            # 抓取 / 回补 / AI 后台线程
+        self.qthread = None           # 档案与明细计算线程（含次日涨幅）
+        self.day = self._init_day()
+        self.selected_kw = None
+        self.hits, self.stats, self.hist = [], [], []
+
+        head = QLabel("席位追踪")
+        head.setObjectName("pageTitle")
+        self.status = QLabel(self.HINT)
+        self.status.setObjectName("muted")
+        self.status.setWordWrap(True)
+
+        b_prev, b_next = QPushButton("◀ 上一交易日"), QPushButton("下一交易日 ▶")
+        self.day_label = QLabel()
+        self.day_label.setObjectName("pageTitle")
+        b_ref = QPushButton("刷新")
+        b_ref.setObjectName("primary")
+        b_back = QPushButton("回补历史")
+        b_back.setToolTip("一次性补抓最近 20 个交易日的数据（已抓过的自动跳过）")
+        b_seats = QPushButton("管理席位")
+        self.b_ai = QPushButton("AI 席位小结")
+        self.b_ai.setEnabled(False)
+        self.b_ai.setToolTip("根据当日席位动向生成小结，确认后写入当日笔记")
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.addWidget(b_prev)
+        bar.addWidget(self.day_label)
+        bar.addWidget(b_next)
+        bar.addSpacing(16)
+        bar.addWidget(b_ref)
+        bar.addWidget(b_back)
+        bar.addWidget(b_seats)
+        bar.addWidget(self.b_ai)
+        bar.addStretch()
+
+        self.archive = mk_table(["追踪席位", "备注", "近30日上榜", "累计净买(万)", "平均次日涨幅", "最近上榜"])
+        self.hits_tb = mk_table(["席位", "股票", "买入(万)", "卖出(万)", "净额(万)", "当日涨跌", "上榜原因"])
+        self.detail = mk_table(["日期", "股票", "买入(万)", "卖出(万)", "净额(万)", "当日涨跌", "次日涨跌", "上榜原因"])
+        self.detail_label = QLabel("选中席位近期明细（点击左侧席位行切换）")
+        self.detail_label.setObjectName("muted")
+
+        cap1 = QLabel("席位档案（近 30 日）")
+        cap1.setObjectName("muted")
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        left.addWidget(cap1)
+        left.addWidget(self.archive, 1)
+        left_w = QWidget()
+        left_w.setLayout(left)
+        cap2 = QLabel("当日动向（追踪席位）")
+        cap2.setObjectName("muted")
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        right.addWidget(cap2)
+        right.addWidget(self.hits_tb, 1)
+        right.addWidget(self.detail_label)
+        right.addWidget(self.detail, 1)
+        right_w = QWidget()
+        right_w.setLayout(right)
+        split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.addWidget(left_w)
+        split.addWidget(right_w)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 5)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+        lay.addWidget(head)
+        lay.addLayout(bar)
+        lay.addWidget(self.status)
+        lay.addWidget(split, 1)
+
+        b_prev.clicked.connect(lambda: self.shift(-1))
+        b_next.clicked.connect(lambda: self.shift(1))
+        b_ref.clicked.connect(self.refresh)
+        b_back.clicked.connect(self.backfill)
+        b_seats.clicked.connect(self.manage_seats)
+        self.b_ai.clicked.connect(self.ai_brief)
+        self.archive.cellClicked.connect(self.pick_seat)
+
+        self.paint()
+        self.requery()
+
+    def _init_day(self):
+        """初始日期：优先最近已抓取的交易日；否则今天（非交易日时向前取最近交易日）。"""
+        days = SE.fetched_days()
+        if days:
+            return days[0]
+        today = dt.date.today()
+        holidays = D.load_holidays()
+        if today.weekday() >= 5 or today.isoformat() in holidays:
+            return SE.prev_day(today.isoformat(), holidays)
+        return today.isoformat()
+
+    # ---------- 绘制 ----------
+
+    def paint(self):
+        self.day_label.setText("%s %s" % (self.day, D.fmt_day(self.day)))
+        self.hits = SE.day_hits(self.day, [s["kw"] for s in SE.load_seats()])
+        self.b_ai.setEnabled(bool(self.hits))
+        self._paint_hits()
+        self._paint_archive()
+
+    def _paint_hits(self):
+        self.hits_tb.setRowCount(0)
+        for h in self.hits:
+            i = self.hits_tb.rowCount()
+            self.hits_tb.insertRow(i)
+            chg = h["chg"] or 0.0
+            self.hits_tb.setItem(i, 0, cell(h["seat"], None, Qt.AlignLeft | Qt.AlignVCenter))
+            self.hits_tb.setItem(i, 1, cell("%s %s" % (h["code"], h["name"]), None, Qt.AlignLeft | Qt.AlignVCenter))
+            self.hits_tb.setItem(i, 2, cell(_wan(h["buy"])))
+            self.hits_tb.setItem(i, 3, cell(_wan(h["sell"])))
+            self.hits_tb.setItem(i, 4, cell(_wan(h["net"]), RED if h["net"] > 0 else (GREEN if h["net"] < 0 else GRAY)))
+            self.hits_tb.setItem(i, 5, cell("%+.1f%%" % chg, RED if chg > 0 else (GREEN if chg < 0 else GRAY)))
+            self.hits_tb.setItem(i, 6, cell(h["why"], None, Qt.AlignLeft | Qt.AlignVCenter))
+
+    def _paint_archive(self):
+        self.archive.setRowCount(0)
+        for s in self.stats:
+            i = self.archive.rowCount()
+            self.archive.insertRow(i)
+            chg = s["next_chg"] or 0.0
+            self.archive.setItem(i, 0, cell(s["kw"], None, Qt.AlignLeft | Qt.AlignVCenter))
+            self.archive.setItem(i, 1, cell(s["note"], None, Qt.AlignLeft | Qt.AlignVCenter))
+            self.archive.setItem(i, 2, cell(s["count"]))
+            self.archive.setItem(i, 3, cell(_wan(s["net"]), RED if s["net"] > 0 else (GREEN if s["net"] < 0 else GRAY)))
+            self.archive.setItem(i, 4, cell("%+.1f%%" % chg if s["next_chg"] is not None else "—",
+                                            RED if chg > 0 else (GREEN if chg < 0 else GRAY)))
+            self.archive.setItem(i, 5, cell(s["last"] or "—"))
+
+    def _paint_detail(self):
+        self.detail.setRowCount(0)
+        if not self.selected_kw:
+            self.detail_label.setText("选中席位近期明细（点击左侧席位行切换）")
+            return
+        self.detail_label.setText("「%s」近期明细（最新 %d 条）" % (self.selected_kw, len(self.hist)))
+        for h in self.hist:
+            i = self.detail.rowCount()
+            self.detail.insertRow(i)
+            chg = h["chg"] or 0.0
+            nxt = h["next_chg"]
+            self.detail.setItem(i, 0, cell(h["day"]))
+            self.detail.setItem(i, 1, cell("%s %s" % (h["code"], h["name"]), None, Qt.AlignLeft | Qt.AlignVCenter))
+            self.detail.setItem(i, 2, cell(_wan(h["buy"])))
+            self.detail.setItem(i, 3, cell(_wan(h["sell"])))
+            self.detail.setItem(i, 4, cell(_wan(h["net"]), RED if h["net"] > 0 else (GREEN if h["net"] < 0 else GRAY)))
+            self.detail.setItem(i, 5, cell("%+.1f%%" % chg, RED if chg > 0 else (GREEN if chg < 0 else GRAY)))
+            self.detail.setItem(i, 6, cell("%+.1f%%" % nxt if nxt is not None else "—",
+                                           RED if (nxt or 0) > 0 else (GREEN if (nxt or 0) < 0 else GRAY)))
+            self.detail.setItem(i, 7, cell(h["why"], None, Qt.AlignLeft | Qt.AlignVCenter))
+
+    # ---------- 交互 ----------
+
+    def shift(self, d):
+        if self.thread:
+            return
+        if d > 0:
+            nxt = SE.next_day(self.day)
+            if nxt > dt.date.today().isoformat():
+                return
+            self.day = nxt
+        else:
+            self.day = SE.prev_day(self.day)
+        self.paint()
+
+    def pick_seat(self, row, _col):
+        item = self.archive.item(row, 0)
+        if not item:
+            return
+        self.selected_kw = item.text()
+        self.requery()
+
+    def manage_seats(self):
+        dlg = SeatsDialog(self)
+        if dlg.exec() == QDialog.Accepted:
+            self.selected_kw = None
+            self.paint()
+            self.requery()
+
+    # ---------- 抓取 ----------
+
+    def refresh(self):
+        if self.thread:
+            return
+        today = dt.date.today()
+        holidays = D.load_holidays()
+        if not SE.day_summary(self.day) and (today.weekday() >= 5 or today.isoformat() in holidays):
+            # 周末/节假日打开时，自动改抓最近一个交易日
+            self.day = SE.prev_day(today.isoformat(), holidays)
+            self.paint()
+        if SE.day_summary(self.day):
+            self.status.setText("%s 的数据已在本地（每个交易日只抓一次）。" % self.day)
+            return
+        day = self.day
+        self.status.setText("正在获取 %s 的席位数据…" % day)
+        self.thread = Worker(lambda: SE.fetch_day(day))
+        self.thread.done.connect(self.on_done)
+        self.thread.fail.connect(self.on_fail)
+        self.thread.start()
+
+    def on_done(self, day):
+        self.thread = None
+        self.status.setText("已记录 %s 的席位数据。" % day)
+        self.paint()
+        self.requery()
+
+    def on_fail(self, msg):
+        self.thread = None
+        self.status.setText("获取失败：%s" % msg)
+
+    def backfill(self):
+        if self.thread:
+            return
+        self.status.setText("正在回补近 20 个交易日的席位数据，约需 1~2 分钟…")
+        self.thread = Worker(lambda: SE.backfill(20))
+        self.thread.done.connect(self._back_done)
+        self.thread.fail.connect(self.on_fail)
+        self.thread.start()
+
+    def _back_done(self, n):
+        self.thread = None
+        self.status.setText("回补完成，本次新抓取 %d 个交易日。" % n if n
+                            else "近 20 个交易日数据已齐全，无需回补。")
+        self.paint()
+        self.requery()
+
+    # ---------- 本地查询 ----------
+
+    def requery(self):
+        """后台重算席位档案与选中席位明细（次日涨幅依赖行情缓存）。"""
+        if self.qthread:
+            return
+        kw = self.selected_kw
+        seats = SE.load_seats()
+        if SE.fetched_days():
+            self.status.setText(self.BUSY_Q)
+        self.qthread = Worker(lambda: {"stats": SE.seat_stats(seats),
+                                       "hist": SE.seat_history(kw) if kw else []})
+        self.qthread.done.connect(self._q_done)
+        self.qthread.fail.connect(self._q_fail)
+        self.qthread.start()
+
+    def _q_done(self, res):
+        self.qthread = None
+        self.stats, self.hist = res["stats"], res["hist"]
+        self._paint_archive()
+        self._paint_detail()
+        if self.status.text() == self.BUSY_Q and not self.thread:
+            self.status.setText("")
+
+    def _q_fail(self, msg):
+        self.qthread = None
+        self.status.setText("席位档案计算失败：%s" % msg)
+
+    # ---------- AI 小结 ----------
+
+    def ai_brief(self):
+        """根据当日席位动向生成小结，预览确认后写入当日笔记。"""
+        if not self.hits or not ai_ready(self, self.go_settings) or self.thread:
+            return
+        day, hits, stats = self.day, self.hits, self.stats
+        self.b_ai.setEnabled(False)
+        self.status.setText("正在生成 %s 的席位小结，请稍候…" % day)
+        self.thread = Worker(lambda: AI.seat_brief(day, hits, stats))
+        self.thread.done.connect(self._brief_done)
+        self.thread.fail.connect(self._brief_fail)
+        self.thread.start()
+
+    def _brief_end(self):
+        self.thread = None
+        self.b_ai.setEnabled(bool(self.hits))
+        self.status.setText("")
+
+    def _brief_fail(self, msg):
+        self._brief_end()
+        self.status.setText("生成失败：%s" % msg)
+
+    def _brief_done(self, text):
+        self._brief_end()
+        day = self.day
+        dlg = AiResultDialog(
+            self, "席位动向小结",
+            "AI 根据 %s 的席位数据生成，可以直接修改。确认后写入当日笔记；再次生成会替换笔记里原有的小结。" % day,
+            text, "写入当日笔记")
+        if dlg.exec() == QDialog.Accepted and dlg.text().strip() and self.write_note:
+            self.write_note(day, dlg.text(), AI.SEAT_HEADING)
+
+
 class TradeTab(QWidget):
     def __init__(self):
         super().__init__()
@@ -2375,10 +2750,13 @@ class MainWindow(QMainWindow):
         self.notes.go_settings = go_settings
         self.market = MarketTab(self.open_note, self.write_note)
         self.market.go_settings = go_settings
+        self.seats = SeatTab()
+        self.seats.go_settings = go_settings
+        self.seats.write_note = self.write_note
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        for w, t in ((self.alert, "异动触发线"), (self.market, "市场情绪"), (self.notes, "资料库"),
-                     (TradeTab(), "交易记录"), (self.settings, "设置")):
+        for w, t in ((self.alert, "异动触发线"), (self.market, "市场情绪"), (self.seats, "席位追踪"),
+                     (self.notes, "资料库"), (TradeTab(), "交易记录"), (self.settings, "设置")):
             self.tabs.addTab(w, t)
         holder = QWidget()
         hlay = QVBoxLayout(holder)
@@ -2390,13 +2768,14 @@ class MainWindow(QMainWindow):
         self.notes.open_day(day)
         self.tabs.setCurrentWidget(self.notes)
 
-    def write_note(self, day, body):
-        """把 AI 生成的市场情绪小结作为独立章节写入当日笔记，并切换到资料库。"""
-        if self.notes.write_block(day, AI.MARKET_HEADING, body, before="## 二、"):
+    def write_note(self, day, body, heading=None):
+        """把 AI 生成的小结（默认市场情绪章节，可用 heading 指定其他章节）写入当日笔记，并切换到资料库。"""
+        if self.notes.write_block(day, heading or AI.MARKET_HEADING, body, before="## 二、"):
             self.tabs.setCurrentWidget(self.notes)
 
     def closeEvent(self, e):
-        for t in (self.alert.thread, self.market.thread, self.notes.thread, self.settings.thread):
+        for t in (self.alert.thread, self.market.thread, self.notes.thread, self.settings.thread,
+                  self.seats.thread, self.seats.qthread):
             if t and t.isRunning() and not t.wait(3000):
                 # 网络请求无法中途打断；等待超时后强制结束，避免退出时报错
                 t.terminate()

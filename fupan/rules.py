@@ -1,8 +1,15 @@
 """异常波动规则计算（沪深主板 / 创业板 / 科创板）。
 
-每日偏离值 = 个股涨跌幅 - 对应分类指数涨跌幅
-异常波动：连续 3 个交易日累计偏离值达到 ±20%（ST ±12%，创业板/科创板 ±30%）
-严重异常波动：10 个交易日累计 +100%（-50%）、30 个交易日累计 +200%（-70%）、
+偏离值累计采用交易所现行口径（区间法）：
+    偏离值累计 = 个股区间涨跌幅 − 对应分类指数区间涨跌幅
+               = (期末收盘价/期初前收盘价 − 1) − (指数期末收盘/指数期初前收盘 − 1)
+其中期初为窗口首日的前一交易日收盘（前复权口径下即窗口前一日收盘价）。
+区间法是复利口径：连续 7 个涨停累计约 +95%，而不是逐日相加的 +70%。
+单日偏离值是窗口为 1 天的特例：个股当日涨跌幅 − 指数当日涨跌幅。
+
+异常波动：连续 3 个交易日内偏离值累计达到 ±20%（ST ±12%，创业板/科创板 ±30%），
+          不足 3 天的窗口（1~2 日）累计达标同样构成
+严重异常波动：10 个交易日内累计 +100%（-50%）、30 个交易日内累计 +200%（-70%）、
               10 个交易日内 4 次同向异常波动（创业板/科创板 3 次）
 换手率异常：连续 3 日日均换手率 / 前 5 日日均换手率 >= 30 倍，且 3 日累计换手率 >= 20%
 """
@@ -21,14 +28,24 @@ def rules_for(code, name):
     return [("3日", 3, abn, "异常波动"), ("10日", 10, 1.00, "严重异动"), ("30日", 30, 2.00, "严重异动")]
 
 
-def deviations(stock, index):
-    """按日期对齐，返回 [(日期, 偏离值)]。"""
-    idx = dict((d, c) for d, c, _ in index)
-    out = []
-    for (d0, c0, _), (d1, c1, _) in zip(stock, stock[1:]):
-        if d1 in idx and d0 in idx:
-            out.append((d1, c1 / c0 - 1 - (idx[d1] / idx[d0] - 1)))
-    return out
+def _range_dev(stock, idxmap, j, i):
+    """区间偏离值：以 stock[j] 的收盘为期初前收盘、stock[i] 的收盘为期末。
+
+    j 为窗口首日的前一交易日。指数缺该日数据时退化为纯个股区间涨幅。
+    """
+    d0, c0 = stock[j][0], stock[j][1]
+    d1, c1 = stock[i][0], stock[i][1]
+    r = c1 / c0 - 1
+    i0, i1 = idxmap.get(d0), idxmap.get(d1)
+    if i0 and i1:
+        r -= i1 / i0 - 1
+    return r
+
+
+def window_dev(stock, idxmap, n):
+    """最近 n 个交易日的偏离值累计（区间法）。历史不足 n 天时按最早可得数据起算。"""
+    j = max(len(stock) - 1 - n, 0)
+    return _range_dev(stock, idxmap, j, len(stock) - 1)
 
 
 def price_limit(code, name):
@@ -44,18 +61,26 @@ def tick_up(price):
     return math.ceil(round(price * 100, 6)) / 100
 
 
-def abnormal_events(devs, th):
-    """按“触发后次一交易日重新累计”的方式，找出异常波动发生的日期。返回 [(下标, 方向)]。"""
+def abnormal_events(stock, idxmap, th):
+    """找出异常波动发生日：最近 1~3 日窗口内偏离值累计达到 ±th 即触发，
+    触发后次一交易日重新累计（对应规则“自公告次一交易日重新计算”）。
+    返回 [(下标, 方向)]，下标对应 stock 行号。
+    """
     out, start = [], 0
-    for i in range(len(devs)):
-        s = sum(v for _, v in devs[start:i + 1])
-        if i - start + 1 >= 3:
-            if s >= th:
+    for i in range(1, len(stock)):
+        for l in (1, 2, 3):
+            j = i - l
+            if j < start:
+                break
+            d = _range_dev(stock, idxmap, j, i)
+            if d >= th:
                 out.append((i, "向上"))
-                start = i + 1
-            elif s <= -th:
+                start = i
+                break
+            if d <= -th:
                 out.append((i, "向下"))
-                start = i + 1
+                start = i
+                break
     return out
 
 
@@ -72,9 +97,9 @@ def turnover_check(stock):
 
 def analyze(code, name, stock, index, holidays=None):
     """stock: [(日期, 收盘价, 换手率)]，index: [(日期, 收盘价, 换手率)]。"""
-    devs = deviations(stock, index)
+    idxmap = {d: c for d, c, _ in index}
     last_day, price = stock[-1][:2]
-    today_dev = devs[-1][1] if devs else 0.0
+    today_dev = _range_dev(stock, idxmap, len(stock) - 2, len(stock) - 1) if len(stock) >= 2 else 0.0
     limit = price_limit(code, name)
     futures = D.next_trading_days(last_day, 10, holidays)
     rules = rules_for(code, name)
@@ -83,7 +108,7 @@ def analyze(code, name, stock, index, holidays=None):
     res = {"code": code, "name": name, "price": price, "day": last_day, "today_dev": today_dev,
            "limit": limit, "rules": [], "grid": [], "triggered": [], "warnings": []}
     for label, n, th, kind in rules:
-        cur = sum(v for _, v in devs[-n:])
+        cur = window_dev(stock, idxmap, n)
         down_th = -th if n == 3 else (-0.5 if n == 10 else -0.7)
         if cur >= th or cur <= down_th:
             state = "已触发"
@@ -94,8 +119,8 @@ def analyze(code, name, stock, index, holidays=None):
             state = "正常"
         res["rules"].append({"label": label, "n": n, "th": th, "cur": cur, "state": state, "kind": kind})
 
-    ev = abnormal_events(devs, rules[0][2])
-    ev = [d for i, d in ev if i >= len(devs) - 10]
+    ev = abnormal_events(stock, idxmap, rules[0][2])
+    ev = [d for i, d in ev if i >= len(stock) - 10]
     res["abn"] = {"up": ev.count("向上"), "down": ev.count("向下"), "need": need_count}
     if res["abn"]["up"] >= need_count or res["abn"]["down"] >= need_count:
         res["triggered"].append("严重异动(10日内%d次同向异常波动)" % need_count)
@@ -104,14 +129,18 @@ def analyze(code, name, stock, index, holidays=None):
     if res["turnover"]["flag"]:
         res["triggered"].append("异常波动(换手率)")
 
+    closes = [s[1] for s in stock]
     for label, n, th, kind in rules:
         line = []
         for k in range(1, 11):
-            past = sum(v for _, v in devs[-(n - k):]) if k < n else 0.0
-            need = th - past
-            line.append({"need": need, "price": tick_up(price * (1 + need)) if need > 0 else price,
-                         # 触发靠每日涨幅累加，k 天最多累加约 k 个涨停
-                         "reach": need <= limit * k + 1e-9})
+            # T+k 的 N 日窗口 = 已实现的最近 (N-k) 天 + 未来 k 天；期初前收盘为 (N-k) 天前收盘
+            span = n - k + 1
+            base = closes[-span] if span <= len(closes) else closes[0]
+            target = base * (1 + th)          # 指数平盘假设下，T+k 当天触发所需达到的价
+            need = target / price - 1
+            line.append({"need": need, "price": tick_up(target) if need > 0 else price,
+                         # 未来 k 天每天涨停（指数不动）能否覆盖缺口
+                         "reach": (1 + limit) ** k >= target / price + 1e-9})
         res["grid"].append(line)
     res["days"] = futures
     return res
