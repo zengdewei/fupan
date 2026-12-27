@@ -27,6 +27,7 @@ import data as D
 import ai as AI
 import files as F
 import journal as J
+import news as N
 import rules as R
 import seats as SE
 import sentiment as S
@@ -2825,10 +2826,12 @@ class MainWindow(QMainWindow):
         self.seats = SeatTab()
         self.seats.go_settings = go_settings
         self.seats.write_note = self.write_note
+        self.news = N.NewsTab()
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         for w, t in ((self.alert, "异动触发线"), (self.market, "市场情绪"), (self.seats, "席位追踪"),
-                     (self.notes, "资料库"), (TradeTab(), "交易记录"), (self.settings, "设置")):
+                     (self.news, "每日资讯"), (self.notes, "资料库"), (TradeTab(), "交易记录"),
+                     (self.settings, "设置")):
             self.tabs.addTab(w, t)
         holder = QWidget()
         hlay = QVBoxLayout(holder)
@@ -2847,7 +2850,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         for t in (self.alert.thread, self.market.thread, self.notes.thread, self.settings.thread,
-                  self.seats.thread, self.seats.qthread):
+                  self.seats.thread, self.seats.qthread, self.news.thread):
             if t and t.isRunning() and not t.wait(3000):
                 # 网络请求无法中途打断；等待超时后强制结束，避免退出时报错
                 t.terminate()
