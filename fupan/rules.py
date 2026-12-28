@@ -42,10 +42,48 @@ def _range_dev(stock, idxmap, j, i):
     return r
 
 
-def window_dev(stock, idxmap, n):
-    """最近 n 个交易日的偏离值累计（区间法）。历史不足 n 天时按最早可得数据起算。"""
-    j = max(len(stock) - 1 - n, 0)
-    return _range_dev(stock, idxmap, j, len(stock) - 1)
+def cumulative_scan(stock, idxmap, n, th_up, th_down):
+    """滑动窗口扫描 + 触发后重新累计。
+
+    - 触发检测：扫描全部历史窗口（长度 1..n、期初不早于上一触发日），
+      一旦偏离值累计达到 ±阈值即记一次触发，并从触发日次一交易日重新累计。
+    - 当前累计：最近 n 个交易日内（且期初不早于上一触发日）的滑动窗口峰值。
+
+    返回 (cur, history)：
+    - cur: 当前累计偏离值 = 最近 n 个交易日内任意窗口的最大偏离值（带符号；
+           若最近一次触发恰在最新交易日，则为该次触发值）
+    - history: [(日期, 方向), ...]，按时间先后。
+    """
+    history = []
+    base = 0            # 触发后重新累计的期初前一日下标
+    last = None         # 最近一次触发 (下标, 方向, 触发偏离值)
+    # 1) 触发检测：全历史
+    for i in range(1, len(stock)):
+        for l in range(1, n + 1):
+            j = i - l
+            if j < base:
+                break
+            d = _range_dev(stock, idxmap, j, i)
+            if d >= th_up:
+                history.append((stock[i][0], "向上"))
+                last = (i, "向上", d)
+                base = i
+                break
+            if d <= th_down:
+                history.append((stock[i][0], "向下"))
+                last = (i, "向下", d)
+                base = i
+                break
+    # 2) 当前累计：最近 n 个交易日内（期初不早于 base 与 今天-n）的滑动窗口峰值
+    if last and last[0] == len(stock) - 1:
+        return last[2], history
+    lo = max(base, len(stock) - 1 - n)
+    peak = 0.0
+    for i in range(lo + 1, len(stock)):
+        for l in range(1, min(n, i - lo) + 1):
+            d = _range_dev(stock, idxmap, i - l, i)
+            peak = max(peak, d, key=abs)
+    return peak, history
 
 
 def price_limit(code, name):
@@ -106,18 +144,20 @@ def analyze(code, name, stock, index, holidays=None):
     need_count = 3 if code.startswith(("300", "301", "688", "689")) else 4
 
     res = {"code": code, "name": name, "price": price, "day": last_day, "today_dev": today_dev,
-           "limit": limit, "rules": [], "grid": [], "triggered": [], "warnings": []}
+           "limit": limit, "rules": [], "grid": [], "triggered": [], "warnings": [], "histories": []}
     for label, n, th, kind in rules:
-        cur = window_dev(stock, idxmap, n)
         down_th = -th if n == 3 else (-0.5 if n == 10 else -0.7)
+        cur, hist = cumulative_scan(stock, idxmap, n, th, down_th)
         if cur >= th or cur <= down_th:
             state = "已触发"
             res["triggered"].append("%s(%s%s)" % (kind, label, "向上" if cur >= th else "向下"))
-        elif cur >= th * 0.8:
+        elif cur >= th * 0.8 or cur <= down_th * 0.8:
             state = "接近"
         else:
             state = "正常"
         res["rules"].append({"label": label, "n": n, "th": th, "cur": cur, "state": state, "kind": kind})
+        if hist:
+            res["histories"].append({"label": label, "kind": kind, "n": n, "events": hist})
 
     ev = abnormal_events(stock, idxmap, rules[0][2])
     ev = [d for i, d in ev if i >= len(stock) - 10]
@@ -130,16 +170,26 @@ def analyze(code, name, stock, index, holidays=None):
         res["triggered"].append("异常波动(换手率)")
 
     closes = [s[1] for s in stock]
+    last_idx_close = index[-1][1] if index else 0.0
     for label, n, th, kind in rules:
         line = []
         for k in range(1, 11):
-            # T+k 的 N 日窗口 = 已实现的最近 (N-k) 天 + 未来 k 天；期初前收盘为 (N-k) 天前收盘
-            span = n - k + 1
+            # T+k 的 N 日窗口 = 已实现的最近 (N-k) 天 + 未来 k 天；期初前收盘为 (N-k) 天前收盘。
+            # k >= N 时窗口全部在未来，期初前收盘取当前价（span 下限钳制为 1，避免取到最早行情）。
+            span = max(n - k + 1, 1)
             base = closes[-span] if span <= len(closes) else closes[0]
-            target = base * (1 + th)          # 指数平盘假设下，T+k 当天触发所需达到的价
+            # 指数修正：偏离值累计 = 个股区间涨幅 − 指数区间涨幅，故触发价应随指数区间涨跌同向修正。
+            # 这里用「窗口期初前指数收盘 -> 最新指数收盘」的区间涨幅，等价于假设未来指数维持最新收盘不变
+            # （同花顺同口径）。指数下跌会降低触发门槛，上涨会抬高门槛。
+            idx_ret = 0.0
+            if span <= len(stock):
+                i0 = idxmap.get(stock[-span][0])
+                if i0:
+                    idx_ret = last_idx_close / i0 - 1
+            target = base * (1 + th + idx_ret)
             need = target / price - 1
             line.append({"need": need, "price": tick_up(target) if need > 0 else price,
-                         # 未来 k 天每天涨停（指数不动）能否覆盖缺口
+                         # 未来 k 天每天涨停（指数维持最新收盘）能否覆盖缺口
                          "reach": (1 + limit) ** k >= target / price + 1e-9})
         res["grid"].append(line)
     res["days"] = futures
