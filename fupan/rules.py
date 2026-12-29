@@ -174,19 +174,20 @@ def analyze(code, name, stock, index, holidays=None):
     for label, n, th, kind in rules:
         line = []
         for k in range(1, 11):
-            # T+k 的 N 日窗口 = 已实现的最近 (N-k) 天 + 未来 k 天；期初前收盘为 (N-k) 天前收盘。
-            # k >= N 时窗口全部在未来，期初前收盘取当前价（span 下限钳制为 1，避免取到最早行情）。
-            span = max(n - k + 1, 1)
-            base = closes[-span] if span <= len(closes) else closes[0]
-            # 指数修正：偏离值累计 = 个股区间涨幅 − 指数区间涨幅，故触发价应随指数区间涨跌同向修正。
-            # 这里用「窗口期初前指数收盘 -> 最新指数收盘」的区间涨幅，等价于假设未来指数维持最新收盘不变
-            # （同花顺同口径）。指数下跌会降低触发门槛，上涨会抬高门槛。
+            # T+k 的 N 日窗口 = 已实现的最近 (N-k) 天 + 未来 k 天。
+            # 触发价取「窗口内收盘价最低的一天」为期初基准（即偏离值峰值窗口期初，
+            # 与"当前累计"同口径，同花顺同口径），再乘 (1 + 阈值 + 指数区间涨幅)。
+            # 指数区间涨幅 = 期初指数 -> 最新指数（等价假设未来指数维持最新收盘）。
+            m = n - k
+            if m >= 1:
+                base_day, base_price = min(stock[-m-1:], key=lambda s: s[1])[:2]
+            else:
+                base_day, base_price = stock[-1][0], price   # 窗口全在未来，期初=当前价
             idx_ret = 0.0
-            if span <= len(stock):
-                i0 = idxmap.get(stock[-span][0])
-                if i0:
-                    idx_ret = last_idx_close / i0 - 1
-            target = base * (1 + th + idx_ret)
+            i0 = idxmap.get(base_day)
+            if i0:
+                idx_ret = last_idx_close / i0 - 1
+            target = base_price * (1 + th + idx_ret)
             need = target / price - 1
             line.append({"need": need, "price": tick_up(target) if need > 0 else price,
                          # 未来 k 天每天涨停（指数维持最新收盘）能否覆盖缺口
