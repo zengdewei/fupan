@@ -247,6 +247,17 @@ QTableWidget#compact QHeaderView::section {
     padding: 6px 8px;
 }
 
+/* 异动触发线明细表：12px 紧凑排版，完整显示「N日X%触发价 xxx」不折行，行高留足留白 */
+QTableWidget#detailTable {
+    font-size: 12px;
+}
+QTableWidget#detailTable::item {
+    padding: 10px 4px;
+}
+QTableWidget#detailTable QHeaderView::section {
+    padding: 8px 4px;
+}
+
 /* ---------- 列表 ---------- */
 QListWidget {
     background: #ffffff;

@@ -9,14 +9,15 @@ import re
 import shutil
 import sys
 
-from PySide6.QtCore import QDate, QDir, QEvent, QFileInfo, QModelIndex, QSortFilterProxyModel, QThread, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QCursor, QDesktopServices, QFont, QImageReader, QTextCursor
+from PySide6.QtCore import QDate, QDir, QEvent, QFileInfo, QModelIndex, QPoint, QRect, QRectF, QSize, QSortFilterProxyModel, QThread, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QImageReader, QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDoubleSpinBox, QFileDialog, QFileSystemModel,
     QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter,
-    QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QTreeView, QVBoxLayout, QWidget)
+    QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem,
+    QTabWidget, QTextBrowser, QTreeView, QVBoxLayout, QWidget)
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -251,6 +252,51 @@ def cell(text, color=None, align=Qt.AlignCenter, tip=None):
     return c
 
 
+class RuleLineDelegate(QStyledItemDelegate):
+    """明细表「触发规则」单元格：按行着色（最早触发的那档规则标红）。
+
+    单元格文本仍是完整的多行纯文本（复制 / 悬停提示不变），
+    逐行颜色经 item.setData(RULE_ROLE, [(文本, 颜色或 None), ...]) 传入。
+    """
+
+    RULE_ROLE = Qt.UserRole + 1
+
+    def paint(self, painter, option, index):
+        lines = index.data(self.RULE_ROLE)
+        if not isinstance(lines, list) or not lines:
+            return super().paint(painter, option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+        painter.save()
+        painter.setFont(opt.font)
+        fm = painter.fontMetrics()
+        line_h = fm.height() + 8  # 行距略加，避免两行价格挤在一起
+        selected = bool(opt.state & QStyle.State_Selected)
+        default_color = opt.palette.color(QPalette.HighlightedText if selected else QPalette.Text)
+        rect = opt.rect
+        y = rect.top() + (rect.height() - line_h * len(lines)) / 2.0
+        for text, color in lines:
+            painter.setPen(color or default_color)
+            painter.drawText(QRectF(rect.left(), y, rect.width(), line_h), Qt.AlignCenter, text)
+            y += line_h
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        """按逐行文本固定为「行数 × 行高 + 内边距」，行高留足留白，避免拥挤与换行撑高。"""
+        lines = index.data(self.RULE_ROLE)
+        if not isinstance(lines, list) or not lines:
+            return super().sizeHint(option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        fm = QFontMetrics(opt.font)
+        line_h = fm.height() + 8
+        return QSize(max(fm.horizontalAdvance(t) for t, _ in lines) + 10,
+                     line_h * len(lines) + 10)
+
+
 def _wan(v):
     """金额（元）显示为万元，保留 1 位小数。"""
     return "%.1f" % (v / 1e4)
@@ -306,12 +352,12 @@ RULE_HELP_HTML = """
 <b>换手率</b>：最近 3 日日均换手率 ÷ 前 5 日日均换手率；比值 ≥ 30 倍且 3 日累计换手率 ≥ 20% 记为“异常波动（换手率）”。
 </p>
 
-<p style="margin:8px 0 2px 0;"><b>4. 下方明细表 T+1 ~ T+10 怎么算</b></p>
-<p style="margin:0 0 3px 0;">假设未来指数维持最新收盘不变（与同花顺异动口径一致）。从今天起第 k 个交易日（T+k）回看 N 日窗口，由“已发生的最近 (N−k) 天”和“未来 k 天”组成，触发价的期初取窗口内收盘价最低的一天（偏离值峰值窗口期初）：</p>
+<p style="margin:8px 0 2px 0;"><b>4. 下方明细表 T+0 ~ T+7 怎么算</b></p>
+<p style="margin:0 0 3px 0;">假设未来指数维持最新收盘不变（与同花顺异动口径一致）。T+k 为从今天起第 k 个交易日（T+0 即今日已收盘），回看 N 日窗口由“已发生的最近 (N−k) 天”和“未来 k 天”组成，触发价的期初取窗口内收盘价最低的一天（偏离值峰值窗口期初）：</p>
 <p style="margin:0 0 3px 0; background-color:#f5f7fa;">目标价 = 窗口内最低收盘价 × (1 + 阈值 + 指数区间涨幅)（k ≥ N 时窗口全在未来，按当前价 × (1 + 阈值) 计）<br>
 需要涨幅 = 目标价 ÷ 当前价 − 1</p>
 <p style="margin:0 0 8px 0;">
-每格上行为目标价，下行为需要涨幅。<b>红色</b>表示需要涨幅在单日涨跌停幅度（主板 10%、创业板/科创板 20%、ST 5%）以内，<b>当日即可覆盖</b>（当天就可能触发）；<b>灰色</b>表示需要涨幅超过 k 个交易日内涨跌停幅度的累计上限，基本无法按期达到；<b>已满足</b>表示即使不涨，滚动后的窗口也已达阈值。<br>
+明细表按列排布：行为交易日 / 触发涨幅 / 触发规则，列为 T+0 ~ T+7。<b>触发涨幅</b>行上行为三档中最早触发的所需涨幅，下行为对应触发价；<b>触发规则</b>行每格只完整列出 10 日 / 30 日两档的规则与触发价，<b>最早触发的那一档标红</b>（若最早触发的是 3 日规则，该行不重复显示，红色体现在上方“触发涨幅”行），3 日规则可在悬停单格的 tooltip 中看到。<b>红色</b>表示需要涨幅在单日涨跌停幅度（主板 10%、创业板/科创板 20%、ST 5%）以内，<b>当日即可覆盖</b>（当天就可能触发）；<b>灰色</b>表示需要涨幅超过 k 个交易日内涨跌停幅度的累计上限，基本无法按期达到；<b>已触发 / 已满足</b>表示即使不涨，窗口也已达阈值。<br>
 例：3 日规则、现价 11 元、最近 3 日累计已 +21%：T+1 窗口由最近 2 天和明天组成，期初前收盘为 2 天前收盘价，设 10 元，则目标价 12 元、还需涨 9.1%；到 T+3 窗口全由未来 3 天组成，目标价统一为 13.2 元（11 × 1.2）。
 </p>
 
@@ -381,7 +427,7 @@ class AlertTab(QWidget):
         self.banner = QLabel(
             "口径：<b>偏离值累计</b> = 个股区间涨幅 − 指数区间涨幅（交易所现行区间法，复利口径）；"
             "<b>T+3 / T+10 / T+30</b> = 连续 N 日内任意窗口的最大偏离值（滑动窗口峰值，触发后重新累计；斜杠后为触发阈值）；"
-            "<b>明细表</b> = 未来 T+1~T+10 各交易日的触发价 / 需要涨幅（假设未来指数维持最新收盘）。"
+            "<b>明细表</b> = 今日 T+0 起至 T+7 各交易日的触发价 / 需要涨幅（假设未来指数维持最新收盘）。"
             "红涨绿跌，<span style='color:#9aa1ad;'>灰色价格表示按涨跌停限制 k 天内也难达到</span>；"
             "完整算法与示例点右侧「规则说明」查看。")
         self.banner.setObjectName("hintBanner")
@@ -402,37 +448,32 @@ class AlertTab(QWidget):
             "已触发（达阈值）/ 接近（达阈值 80%）/ 正常",
         ]):
             self.summary.horizontalHeaderItem(i).setToolTip(tip)
-        # 让内容多的列自适应加宽，短列保持紧凑；用户仍可拖动表头手动调整
+        # 各列随窗口宽度按比例缩放，表头与单元格自动对齐、内容不截断。
+        # 各列相对权重：状态列最宽，其次近10日异动、换手率，短列（代码/现价）稍窄。
+        # 记录「基准列宽 + 基准总宽」，resizeEvent 里按窗口变化等比缩放，仍可拖动表头微调。
         header = self.summary.horizontalHeader()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(QHeaderView.Interactive)
-        widths = {0: 72, 1: 80, 2: 68, 3: 88, 4: 120, 5: 146, 6: 146, 7: 140, 8: 140, 9: 104}
-        for col, w in widths.items():
+        self._summary_weights = [76, 84, 72, 96, 116, 136, 136, 176, 150, 200]
+        for col, w in enumerate(self._summary_weights):
             self.summary.setColumnWidth(col, w)
-        header.setSectionResizeMode(7, QHeaderView.Stretch)
-        header.setSectionResizeMode(8, QHeaderView.Stretch)
-        self.detail = mk_table(["交易日", "触发涨幅", "触发规则"])
-        dheader = self.detail.horizontalHeader()
-        dheader.setStretchLastSection(False)
-        self.detail.setColumnWidth(0, 150)
-        self.detail.setColumnWidth(1, 150)
-        for col in range(2, self.detail.columnCount()):
-            dheader.setSectionResizeMode(col, QHeaderView.Stretch)
-        self.detail.horizontalHeaderItem(0).setToolTip("未来交易日：从今天起第 N 个交易日")
-        self.detail.horizontalHeaderItem(1).setToolTip("最终触发涨幅：三档规则（T+3/T+10/T+30）中最早触发的所需涨幅，及对应触发价")
-        self.detail.horizontalHeaderItem(2).setToolTip("各档规则触发价：T+3 异常波动 / T+10、T+30 严重异动，★ 为最早触发的一档")
-        self.detail.setMinimumHeight(170)
-        split = QSplitter(Qt.Horizontal)
-        split.setChildrenCollapsible(False)
-        split.addWidget(self.summary)
-        split.addWidget(self.detail)
-        split.setStretchFactor(0, 3)
-        split.setStretchFactor(1, 2)
+        header.setMinimumSectionSize(56)
+        # 明细表按转置布局：行为「交易日 / 触发涨幅 / 触发规则」，列为 T+0 ~ T+7
+        self.detail = mk_table(["项目"] + ["T+%d" % k for k in range(0, 8)])
+        self.detail.setObjectName("detailTable")
+        self.detail.setWordWrap(True)
+        self.detail.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        # 规则表行高留白：交易日 / 触发涨幅 两行的默认行高设为 46px（含上下留白）
+        self.detail.verticalHeader().setDefaultSectionSize(46)
+        self.detail.verticalHeader().setMinimumSectionSize(40)
+        self.detail.setItemDelegateForRow(2, RuleLineDelegate(self.detail))
+        self._style_detail(8)
+        self._fit_detail_height()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(10)
         b_help = QPushButton("规则说明")
-        b_help.setToolTip("查看偏离值、三档阈值和 T+1~T+10 触发价的计算方式与示例")
+        b_help.setToolTip("查看偏离值、三档阈值和 T+0~T+7 触发价的计算方式与示例")
         row_status = QHBoxLayout()
         row_status.setSpacing(10)
         row_status.addWidget(self.status, 1)
@@ -440,7 +481,8 @@ class AlertTab(QWidget):
         lay.addLayout(bar)
         lay.addWidget(self.banner)
         lay.addLayout(row_status)
-        lay.addWidget(split, 1)
+        lay.addWidget(self.summary, 1)
+        lay.addWidget(self.detail, 0)
         b_help.clicked.connect(lambda: RuleHelpDialog(self).exec())
         self.edit.returnPressed.connect(self.add)
         b_add.clicked.connect(self.add)
@@ -537,8 +579,22 @@ class AlertTab(QWidget):
         self.paint_summary()
         if results:
             self.summary.selectRow(0)
+        self._scale_columns()
 
     def paint_summary(self):
+        # T+3/T+10/T+30 阈值与“需 N 次”若全部自选股一致，就提到表头，单元格只留数值
+        ths = []
+        for i in range(3):
+            vals = {r["rules"][i]["th"] for r in self.results}
+            ths.append(vals.pop() if len(vals) == 1 else None)
+        needs = {r["abn"]["need"] for r in self.results}
+        need = needs.pop() if len(needs) == 1 else None
+        for i, base in enumerate(["T+3", "T+10", "T+30"]):
+            th = ths[i]
+            self.summary.horizontalHeaderItem(4 + i).setText(
+                "%s（%d%%）" % (base, int(round(th * 100))) if th is not None else base)
+        self.summary.horizontalHeaderItem(7).setText(
+            "近10日异动（需%d次）" % need if need is not None else "近10日异动")
         self.summary.setRowCount(0)
         for it in self.items:
             res = next((r for r in self.results if r["code"] == it["code"]), None)
@@ -555,50 +611,160 @@ class AlertTab(QWidget):
             self.summary.setItem(r, 3, cell(pct(dev), RED if dev >= 0 else GREEN))
             for i, rule in enumerate(res["rules"]):
                 cur = rule["cur"]
-                self.summary.setItem(r, 4 + i, cell("%s / %d%%" % (pct(cur), rule["th"] * 100), RED if cur >= 0 else GREEN))
+                txt = pct(cur)
+                if ths[i] is None:
+                    txt += " / %d%%" % int(round(rule["th"] * 100))
+                self.summary.setItem(r, 4 + i, cell(txt, RED if cur >= 0 else GREEN))
             abn = res["abn"]
-            self.summary.setItem(r, 7, cell("向上 %d / 向下 %d（需 %d）" % (abn["up"], abn["down"], abn["need"])))
+            abn_txt = "向上 %d / 向下 %d" % (abn["up"], abn["down"])
+            if need is None:
+                abn_txt += "（需 %d）" % abn["need"]
+            self.summary.setItem(r, 7, cell(abn_txt))
             to = res["turnover"]
             ratio = "%.0f倍" % to["ratio"] if to["ratio"] < 1e6 else "极高"
             self.summary.setItem(r, 8, cell("%s，3日累计 %.0f%%" % (ratio, to["sum3"]),
                                            RED if to["flag"] else None))
             state, color = state_text(res)
-            self.summary.setItem(r, 9, cell(state, color, Qt.AlignLeft | Qt.AlignVCenter))
+            self.summary.setItem(r, 9, cell(state, color, Qt.AlignLeft | Qt.AlignVCenter, tip=state))
+
+    def _style_detail(self, n_cols):
+        """明细表列样式：第 0 列为行标签（固定 84px），其余 n_cols 列随窗口宽度按比例缩放、可拖动。"""
+        dheader = self.detail.horizontalHeader()
+        dheader.setStretchLastSection(False)
+        dheader.setSectionResizeMode(0, QHeaderView.Interactive)
+        self.detail.setColumnWidth(0, 84)
+        tip0 = self.detail.horizontalHeaderItem(0)
+        if tip0:
+            tip0.setToolTip("行标签：交易日 / 触发涨幅 / 触发规则")
+        # 12px 字号下「30日200%触发价 11.63」约 129px，141px 可单行放下；作为缩放基准权重
+        for col in range(1, n_cols + 1):
+            dheader.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.detail.setColumnWidth(col, 141)
+            k = col - 1
+            it = self.detail.horizontalHeaderItem(col)
+            if it:
+                it.setToolTip("T+%d：%s" % (k, "今天（最新交易日）" if k == 0 else "从今天起第 %d 个交易日" % k))
+        dheader.setMinimumSectionSize(84)
+
+    def _fit_detail_height(self):
+        """让明细表高度收缩到三行内容所需，贴在页面底部，把剩余高度让给汇总表。"""
+        h = self.detail.horizontalHeader().height() + 2 * self.detail.frameWidth()
+        rows = self.detail.rowCount()
+        if rows:
+            h += sum(self.detail.rowHeight(r) for r in range(rows))
+        else:
+            h += 3 * self.detail.verticalHeader().defaultSectionSize()
+        self.detail.setFixedHeight(h + 2)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._scale_columns()
+        if getattr(self, "detail", None) is not None:
+            self.detail.resizeRowsToContents()
+            for r in range(self.detail.rowCount()):
+                if self.detail.rowHeight(r) < 46:
+                    self.detail.setRowHeight(r, 46)
+            self._fit_detail_height()
+
+    def _scale_columns(self):
+        """随窗口缩放等比调整列宽：按基准权重等比分配视口宽度，保持各列相对比例、铺满视口、避免错位与截断。"""
+        # 汇总表：按权重等比分配，剩余像素补到最宽列，避免 1px 溢出出现横向滚动条
+        s_vp = self.summary.viewport().width()
+        if s_vp > 0 and getattr(self, "_summary_weights", None):
+            base = sum(self._summary_weights)
+            widths = [wgt * s_vp / base for wgt in self._summary_weights]
+            for i, w in enumerate(widths):
+                self.summary.setColumnWidth(i, int(w))
+            # 舍入误差补到最宽的列
+            diff = s_vp - sum(self.summary.columnWidth(i) for i in range(self.summary.columnCount()))
+            if diff:
+                widest = max(range(self.summary.columnCount()), key=lambda i: self.summary.columnWidth(i))
+                self.summary.setColumnWidth(widest, self.summary.columnWidth(widest) + diff)
+        # 明细表：首列固定 84px，其余 n_cols 列均分剩余宽度（每列不低于 100px，保证规则文字不挤）
+        d = self.detail
+        d_vp = d.viewport().width()
+        n_cols = d.columnCount() - 1
+        if d_vp > 0 and n_cols > 0:
+            self.detail.setColumnWidth(0, 84)
+            rest = d_vp - 84
+            each = max(100, rest // n_cols)
+            for col in range(1, d.columnCount()):
+                self.detail.setColumnWidth(col, each)
+            diff = d_vp - sum(self.detail.columnWidth(i) for i in range(d.columnCount()))
+            if diff:
+                last = d.columnCount() - 1
+                self.detail.setColumnWidth(last, self.detail.columnWidth(last) + diff)
 
     def show_detail(self, row):
+        self.detail.clearContents()
         self.detail.setRowCount(0)
         if not (0 <= row < len(self.results)):
+            self._fit_detail_height()
             return
         res = self.results[row]
         n_days = len(res["days"])
         labels = ["T+3", "T+10", "T+30"]
+        # 转置布局：行 = 交易日 / 触发涨幅 / 触发规则，列 = T+0 ~ T+n-1
+        if self.detail.columnCount() != n_days + 1:
+            self.detail.setColumnCount(n_days + 1)
+            self.detail.setHorizontalHeaderLabels(["项目"] + ["T+%d" % k for k in range(n_days)])
+            self._style_detail(n_days)
+        self.detail.setRowCount(3)
+        row_tips = [
+            "未来交易日：T+0 为今天（最新交易日），其后为从今天起第 N 个交易日",
+            "最终触发涨幅：三档规则（T+3/T+10/T+30）中最早触发的所需涨幅，及对应触发价",
+            "各档规则触发价：显示 10 日 / 30 日两档完整规则与触发价，最早触发的一档标红；悬停单格可见含 3 日在内的完整说明",
+        ]
+        for r, (name, tip) in enumerate(zip(["交易日", "触发涨幅", "触发规则"], row_tips)):
+            it = cell(name, align=Qt.AlignCenter, tip=tip)
+            f = it.font()
+            f.setBold(True)
+            it.setFont(f)
+            self.detail.setItem(r, 0, it)
         for k in range(n_days):
-            self.detail.insertRow(k)
+            col = k + 1
             day_txt = D.fmt_day(res["days"][k]) if k < len(res["days"]) else ""
-            # 交易日列
-            self.detail.setItem(k, 0, cell("T+%d\n%s" % (k + 1, day_txt)))
+            # 交易日行
+            self.detail.setItem(0, col, cell("T+%d\n%s" % (k, day_txt)))
             cells = [line[k] for line in res["grid"]]
             idx = min(range(len(cells)), key=lambda i: cells[i]["need"])  # 最早触发的规则
             c_min = cells[idx]
-            # 触发涨幅列：最终触发涨幅 + 触发价
+            # 触发涨幅行：最终触发涨幅 + 触发价
             if c_min["need"] <= 0:
-                self.detail.setItem(k, 1, cell("已触发\n—", RED))
+                self.detail.setItem(1, col, cell("已触发\n—", RED))
             else:
                 color = RED if c_min["need"] <= res["limit"] else (None if c_min["reach"] else GRAY)
                 it = cell("%s\n触发价 %.2f" % (pct(c_min["need"]), c_min["price"]), color)
                 it.setToolTip("%s 触发价 %.2f 元，需要涨幅 %s" % (labels[idx], c_min["price"], pct(c_min["need"])))
-                self.detail.setItem(k, 1, it)
-            # 触发规则列：三档「N日X%触发价 xxx」
-            rule_lines = []
+                self.detail.setItem(1, col, it)
+            # 触发规则行：只完整显示 10日 / 30日两档，最早触发的一档标红；3 日完整规则放 tooltip
+            rule_lines, rule_tip, rule_rows = [], [], []
             for i, c in enumerate(cells):
                 label = res["rules"][i]["label"]
                 th_pct = int(round(res["rules"][i]["th"] * 100))
                 if c["need"] <= 0:
-                    rule_lines.append("%s%d%%触发价 已满足" % (label, th_pct))
+                    full = "%s%d%%触发价 已满足" % (label, th_pct)
                 else:
-                    rule_lines.append("%s%d%%触发价 %.2f" % (label, th_pct, c["price"]))
-            self.detail.setItem(k, 2, cell("\n".join(rule_lines)))
+                    full = "%s%d%%触发价 %.2f" % (label, th_pct, c["price"])
+                rule_tip.append(full)
+                if i > 0:
+                    rule_lines.append(full)
+                    rule_rows.append((full, RED if i == idx else None))
+            it = cell("\n".join(rule_lines), tip="\n".join(rule_tip))
+            it.setData(RuleLineDelegate.RULE_ROLE, rule_rows)
+            self.detail.setItem(2, col, it)
         self.detail.resizeRowsToContents()
+        # 规则表行高留白：三行统一保证不小于 46px，缓解拥挤
+        for r in range(self.detail.rowCount()):
+            if self.detail.rowHeight(r) < 46:
+                self.detail.setRowHeight(r, 46)
+        self._fit_detail_height()
+        self._scale_columns()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 首次显示、布局稳定后再做一次等比列宽，避免首帧窗口未定型时列宽塌缩
+        self._scale_columns()
 
 
 def _md_inline(text):

@@ -139,7 +139,7 @@ def analyze(code, name, stock, index, holidays=None):
     last_day, price = stock[-1][:2]
     today_dev = _range_dev(stock, idxmap, len(stock) - 2, len(stock) - 1) if len(stock) >= 2 else 0.0
     limit = price_limit(code, name)
-    futures = D.next_trading_days(last_day, 10, holidays)
+    futures = D.next_trading_days(last_day, 7, holidays)
     rules = rules_for(code, name)
     need_count = 3 if code.startswith(("300", "301", "688", "689")) else 4
 
@@ -173,8 +173,8 @@ def analyze(code, name, stock, index, holidays=None):
     last_idx_close = index[-1][1] if index else 0.0
     for label, n, th, kind in rules:
         line = []
-        for k in range(1, 11):
-            # T+k 的 N 日窗口 = 已实现的最近 (N-k) 天 + 未来 k 天。
+        for k in range(0, 8):
+            # T+k 的 N 日窗口 = 已实现的最近 (N-k) 天 + 未来 k 天（k=0 即当日已收盘的窗口）。
             # 触发价取「窗口内收盘价最低的一天」为期初基准（即偏离值峰值窗口期初，
             # 与"当前累计"同口径，同花顺同口径），再乘 (1 + 阈值 + 指数区间涨幅)。
             # 指数区间涨幅 = 期初指数 -> 最新指数（等价假设未来指数维持最新收盘）。
@@ -193,5 +193,5 @@ def analyze(code, name, stock, index, holidays=None):
                          # 未来 k 天每天涨停（指数维持最新收盘）能否覆盖缺口
                          "reach": (1 + limit) ** k >= target / price + 1e-9})
         res["grid"].append(line)
-    res["days"] = futures
+    res["days"] = [last_day] + futures
     return res
