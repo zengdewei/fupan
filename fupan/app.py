@@ -286,14 +286,14 @@ RULE_HELP_HTML = """
 <td><b>规则</b></td><td><b>回看窗口</b></td><td><b>向上阈值</b></td><td><b>向下阈值</b></td>
 </tr>
 <tr>
-<td>3日 异常波动</td><td>最近 3 个交易日</td>
+<td>T+3 异常波动</td><td>最近 3 个交易日</td>
 <td>+20%（ST +12%，创业板/科创板 +30%）</td><td>同幅向下</td>
 </tr>
 <tr>
-<td>10日 严重异动</td><td>最近 10 个交易日</td><td>+100%</td><td>−50%</td>
+<td>T+10 严重异动</td><td>最近 10 个交易日</td><td>+100%</td><td>−50%</td>
 </tr>
 <tr>
-<td>30日 严重异动</td><td>最近 30 个交易日</td><td>+200%</td><td>−70%</td>
+<td>T+30 严重异动</td><td>最近 30 个交易日</td><td>+200%</td><td>−70%</td>
 </tr>
 </table>
 <p style="margin:5px 0 8px 0;">“累计”是区间口径（复利），等于个股区间涨幅减指数区间涨幅，不是逐日涨幅简单相加。累计取“连续 N 日内任意窗口的最大偏离值”（滑动窗口峰值），达到阈值记为“已触发”、达阈值 80% 记为“接近”；触发后自次一交易日重新累计。</p>
@@ -301,7 +301,7 @@ RULE_HELP_HTML = """
 <p style="margin:8px 0 2px 0;"><b>3. 上方汇总表各列</b></p>
 <p style="margin:0 0 8px 0;">
 <b>现价</b>：最新收盘价（前复权）。<br>
-<b>3日 / 10日 / 30日累计</b>：连续 N 日内任意窗口的最大偏离值累计（滑动窗口峰值），区间法；斜杠后为该档触发阈值。触发后重新累计。<br>
+<b>T+3 / T+10 / T+30</b>：连续 N 日内任意窗口的最大偏离值累计（滑动窗口峰值），区间法；斜杠后为该档触发阈值。触发后重新累计。<br>
 <b>近10日异动</b>：最近 10 个交易日内按 1~3 日滚动窗口触发异常波动的次数；每次触发后次一交易日重新累计。同向达到 4 次（创业板/科创板 3 次）即构成严重异常波动。<br>
 <b>换手率</b>：最近 3 日日均换手率 ÷ 前 5 日日均换手率；比值 ≥ 30 倍且 3 日累计换手率 ≥ 20% 记为“异常波动（换手率）”。
 </p>
@@ -379,23 +379,23 @@ class AlertTab(QWidget):
         self.status.setWordWrap(True)
         # 口径提示条：让用户不点开说明也知道表格里每类数字是什么
         self.banner = QLabel(
-            "口径：<b>偏离值累计</b> = 个股区间涨跌幅 − 指数区间涨跌幅（交易所现行区间法，复利口径）；"
-            "<b>累计</b> = 连续 N 日内任意窗口的最大偏离值（滑动窗口峰值，触发后重新累计；斜杠后为触发阈值）；"
-            "<b>明细 T+k</b> = 假设未来指数维持最新收盘的触发价 / 需要涨幅（上行价格、下行涨幅）。"
+            "口径：<b>偏离值累计</b> = 个股区间涨幅 − 指数区间涨幅（交易所现行区间法，复利口径）；"
+            "<b>T+3 / T+10 / T+30</b> = 连续 N 日内任意窗口的最大偏离值（滑动窗口峰值，触发后重新累计；斜杠后为触发阈值）；"
+            "<b>明细表</b> = 未来 T+1~T+10 各交易日的触发价 / 需要涨幅（假设未来指数维持最新收盘）。"
             "红涨绿跌，<span style='color:#9aa1ad;'>灰色价格表示按涨跌停限制 k 天内也难达到</span>；"
             "完整算法与示例点右侧「规则说明」查看。")
         self.banner.setObjectName("hintBanner")
         self.banner.setWordWrap(True)
         self.banner.setTextFormat(Qt.RichText)
-        self.summary = mk_table(["代码", "名称", "现价", "今日偏离", "3日累计", "10日累计", "30日累计",
+        self.summary = mk_table(["代码", "名称", "现价", "今日偏离", "T+3", "T+10", "T+30",
                                  "近10日异动", "换手率", "状态"])
         # 表头悬停提示：逐列解释口径
         for i, tip in enumerate([
             "股票代码", "股票名称", "最新收盘价（前复权）",
             "今日偏离值 = 个股当日涨跌幅 − 板块指数当日涨跌幅",
-            "连续 3 日内任意窗口的最大偏离值累计（滑动窗口峰值，触发后重新累计）/ 触发阈值（主板 20%、ST 12%、创业板/科创板 30%）",
-            "连续 10 日内任意窗口的最大偏离值累计（滑动窗口峰值，触发后重新累计）/ 触发阈值（+100%，向下 −50%）",
-            "连续 30 日内任意窗口的最大偏离值累计（滑动窗口峰值，触发后重新累计）/ 触发阈值（+200%，向下 −70%）",
+            "T+3 = 3 日异常波动：连续 3 日内任意窗口的最大偏离值累计（滑动窗口峰值，触发后重新累计）/ 阈值 ±20%（ST ±12%，创业板/科创板 ±30%）",
+            "T+10 = 10 日严重异动：连续 10 日内任意窗口的最大偏离值累计（滑动窗口峰值，触发后重新累计）/ 阈值 +100%（向下 −50%）",
+            "T+30 = 30 日严重异动：连续 30 日内任意窗口的最大偏离值累计（滑动窗口峰值，触发后重新累计）/ 阈值 +200%（向下 −70%）",
             "最近 10 个交易日内按 1~3 日滚动窗口触发异常波动的次数（触发后次一交易日重新累计）；"
             "同向 4 次（创业板/科创板 3 次）构成严重异常波动",
             "最近 3 日日均换手率 ÷ 前 5 日日均换手率；≥30 倍且 3 日累计换手率 ≥20% 记为换手率异常",
@@ -411,24 +411,18 @@ class AlertTab(QWidget):
             self.summary.setColumnWidth(col, w)
         header.setSectionResizeMode(7, QHeaderView.Stretch)
         header.setSectionResizeMode(8, QHeaderView.Stretch)
-        self.detail = mk_table(["规则", "当前累计"] + ["T+%d" % i for i in range(1, 11)])
+        self.detail = mk_table(["交易日", "触发涨幅", "触发规则"])
         dheader = self.detail.horizontalHeader()
         dheader.setStretchLastSection(False)
-        for col in range(self.detail.columnCount()):
-            dheader.setSectionResizeMode(col, QHeaderView.Interactive)
-        self.detail.setColumnWidth(0, 132)
-        self.detail.setColumnWidth(1, 88)
+        self.detail.setColumnWidth(0, 150)
+        self.detail.setColumnWidth(1, 150)
         for col in range(2, self.detail.columnCount()):
             dheader.setSectionResizeMode(col, QHeaderView.Stretch)
-        self.detail.horizontalHeaderItem(0).setToolTip("触发规则：3日异常波动、10日/30日严重异动")
-        self.detail.horizontalHeaderItem(1).setToolTip("连续 N 日内任意窗口的最大偏离值累计（滑动窗口峰值，触发后重新累计）")
-        for k in range(1, 11):
-            self.detail.horizontalHeaderItem(1 + k).setToolTip(
-                "第 %d 个交易日触发所需：上行为目标价、下行为需要涨幅。<br>"
-                "目标价 = (N−k) 天前收盘价 × (1+阈值)（k ≥ N 时按当前价 × (1+阈值)）。<br>"
-                "灰色表示需涨幅超过 %d 天内涨跌停累计上限，基本无法按期达到。" % (k, k))
+        self.detail.horizontalHeaderItem(0).setToolTip("未来交易日：从今天起第 N 个交易日")
+        self.detail.horizontalHeaderItem(1).setToolTip("最终触发涨幅：三档规则（T+3/T+10/T+30）中最早触发的所需涨幅，及对应触发价")
+        self.detail.horizontalHeaderItem(2).setToolTip("各档规则触发价：T+3 异常波动 / T+10、T+30 严重异动，★ 为最早触发的一档")
         self.detail.setMinimumHeight(170)
-        split = QSplitter(Qt.Vertical)
+        split = QSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
         split.addWidget(self.summary)
         split.addWidget(self.detail)
@@ -576,32 +570,34 @@ class AlertTab(QWidget):
         if not (0 <= row < len(self.results)):
             return
         res = self.results[row]
-        for i, (rule, line) in enumerate(zip(res["rules"], res["grid"])):
-            self.detail.insertRow(i)
-            self.detail.setItem(i, 0, cell("%s %s" % (rule["label"], rule["kind"])))
-            self.detail.setItem(i, 1, cell(pct(rule["cur"])))
-            for k, c in enumerate(line):
-                day_txt = D.fmt_day(res["days"][k]) if k < len(res["days"]) else ""
+        n_days = len(res["days"])
+        labels = ["T+3", "T+10", "T+30"]
+        for k in range(n_days):
+            self.detail.insertRow(k)
+            day_txt = D.fmt_day(res["days"][k]) if k < len(res["days"]) else ""
+            # 交易日列
+            self.detail.setItem(k, 0, cell("T+%d\n%s" % (k + 1, day_txt)))
+            cells = [line[k] for line in res["grid"]]
+            idx = min(range(len(cells)), key=lambda i: cells[i]["need"])  # 最早触发的规则
+            c_min = cells[idx]
+            # 触发涨幅列：最终触发涨幅 + 触发价
+            if c_min["need"] <= 0:
+                self.detail.setItem(k, 1, cell("已触发\n—", RED))
+            else:
+                color = RED if c_min["need"] <= res["limit"] else (None if c_min["reach"] else GRAY)
+                it = cell("%s\n触发价 %.2f" % (pct(c_min["need"]), c_min["price"]), color)
+                it.setToolTip("%s 触发价 %.2f 元，需要涨幅 %s" % (labels[idx], c_min["price"], pct(c_min["need"])))
+                self.detail.setItem(k, 1, it)
+            # 触发规则列：三档「N日X%触发价 xxx」
+            rule_lines = []
+            for i, c in enumerate(cells):
+                label = res["rules"][i]["label"]
+                th_pct = int(round(res["rules"][i]["th"] * 100))
                 if c["need"] <= 0:
-                    it = cell("已满足", GRAY)
-                    it.setToolTip("T+%d（%s）\n当前累计已达到该档阈值，无需再涨" % (k + 1, day_txt))
-                    self.detail.setItem(i, 2 + k, it)
-                    continue
-                cap = res["limit"] * (k + 1) * 100
-                if c["need"] <= res["limit"]:
-                    # 当日（单日涨跌停）即可覆盖，红色标识
-                    color = RED
-                    reach_txt = "当日涨跌停（%.0f%%）即可覆盖，当天就可能触发" % (res["limit"] * 100)
-                elif c["reach"]:
-                    color = None
-                    reach_txt = "%d 天内累计涨停可以覆盖（单日涨跌停上限 %.0f%%）" % (k + 1, res["limit"] * 100)
+                    rule_lines.append("%s%d%%触发价 已满足" % (label, th_pct))
                 else:
-                    color = GRAY
-                    reach_txt = "需涨幅超过 %d 天内涨跌停累计上限 %.0f%%，按涨跌停限制难以按期达到" % (k + 1, cap)
-                item = cell("%.2f\n%s" % (c["price"], pct(c["need"])), color)
-                item.setToolTip("T+%d（%s）\n目标价 %.2f 元 · 需要涨幅 %s\n%s"
-                                % (k + 1, day_txt, c["price"], pct(c["need"]), reach_txt))
-                self.detail.setItem(i, 2 + k, item)
+                    rule_lines.append("%s%d%%触发价 %.2f" % (label, th_pct, c["price"]))
+            self.detail.setItem(k, 2, cell("\n".join(rule_lines)))
         self.detail.resizeRowsToContents()
 
 
@@ -1741,7 +1737,7 @@ class LibraryTab(QWidget):
         day = dlg.get_date()
         if J.load(day).strip() and QMessageBox.question(self, "覆盖", "%s 已有笔记，覆盖吗？" % day) != QMessageBox.Yes:
             return
-        watch = ["| 代码 | 名称 | 现价 | 3日累计 | 10日累计 | 30日累计 | 换手率 | 状态 |",
+        watch = ["| 代码 | 名称 | 现价 | T+3 | T+10 | T+30 | 换手率 | 状态 |",
                  "|---|---|---|---|---|---|---|---|"]
         for res in self.get_results():
             state, _ = state_text(res)
