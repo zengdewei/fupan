@@ -9,7 +9,7 @@ import re
 import shutil
 import sys
 
-from PySide6.QtCore import QDate, QDir, QEvent, QFileInfo, QModelIndex, QPoint, QRect, QRectF, QSize, QSortFilterProxyModel, QThread, Qt, QUrl, Signal
+from PySide6.QtCore import QDate, QDir, QEvent, QFileInfo, QModelIndex, QPoint, QRect, QRectF, QSize, QSortFilterProxyModel, QThread, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QImageReader, QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDoubleSpinBox, QFileDialog, QFileSystemModel,
@@ -28,6 +28,7 @@ import data as D
 import ai as AI
 import files as F
 import journal as J
+import license as LC
 import news as N
 import rules as R
 import seats as SE
@@ -170,6 +171,78 @@ class PasswordDialog(QDialog):
                 QMessageBox.warning(self, "密码错误", "密码不正确，请重试")
                 self.pw1.clear()
                 self.pw1.setFocus()
+
+
+class LicenseDialog(QDialog):
+    """在线激活：输入授权码连发卡服务验证，通过后才能进入主窗口。
+
+    验证走 Worker(QThread)，避免 15s 网络超时卡死 UI；验证期间禁止关闭对话框，
+    防止线程还在跑对话框就销毁。失败展示服务端中文文案（卡不存在/停用/到期/
+    设备上限/卡密与当前软件不匹配）。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(APP_NAME + " · 软件授权")
+        self.setModal(True)
+        self.setFixedWidth(380)
+        self.thread = None
+        title = QLabel("请输入授权码激活")
+        title.setObjectName("pageTitle")
+        hint = QLabel("授权码由售卡方提供（FP- 开头）。激活绑定本机设备，"
+                      "同一授权码可按购卡时约定的设备名额在多台电脑使用；"
+                      "换机前请在「设置 → 在线授权」注销本设备以释放名额。")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        self.key = QLineEdit()
+        self.key.setPlaceholderText("FP-XXXXX-XXXXX-XXXXX-XXXXX")
+        self.ok = QPushButton("激活")
+        self.ok.setObjectName("primary")
+        self.ok.setDefault(True)
+        self.cancel = QPushButton("退出")
+        form = QFormLayout()
+        form.addRow("授权码", self.key)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(self.cancel)
+        btns.addWidget(self.ok)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 20, 20, 20)
+        lay.setSpacing(12)
+        lay.addWidget(title)
+        lay.addWidget(hint)
+        lay.addLayout(form)
+        lay.addLayout(btns)
+        self.ok.clicked.connect(self._try)
+        self.cancel.clicked.connect(self.reject)
+        self.key.returnPressed.connect(self._try)
+
+    def reject(self):
+        # 验证请求在途时拒绝关闭（网络超时 15s 兜底，窗口不会卡死）
+        if self.thread and self.thread.isRunning():
+            return
+        super().reject()
+
+    def _try(self):
+        key = self.key.text().strip()
+        if not key:
+            QMessageBox.warning(self, "提示", "请输入授权码")
+            return
+        self.ok.setEnabled(False)
+        self.ok.setText("验证中…")
+        self.cancel.setEnabled(False)
+        self.thread = Worker(lambda: LC.activate(key))
+        self.thread.done.connect(lambda _st: self.accept())
+        self.thread.fail.connect(self._fail)
+        self.thread.start()
+
+    def _fail(self, err):
+        self.ok.setEnabled(True)
+        self.ok.setText("激活")
+        self.cancel.setEnabled(True)
+        QMessageBox.warning(self, "激活失败", err)
+        self.key.selectAll()
+        self.key.setFocus()
 
 
 def pct(x):
@@ -2768,6 +2841,7 @@ class SettingsTab(QWidget):
         body.setContentsMargins(24, 20, 24, 20)
         body.setSpacing(14)
         body.addWidget(self._build_password())
+        body.addWidget(self._build_license())
         body.addWidget(self._build_llm())
         body.addStretch()
         inner = QWidget()
@@ -2783,6 +2857,7 @@ class SettingsTab(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(scroll)
         self._refresh_password()
+        self._refresh_license()
 
     @staticmethod
     def _card(title, desc):
@@ -2870,6 +2945,45 @@ class SettingsTab(QWidget):
             else "<span style='color:#6b7280;'>已关闭</span>，启动后直接进入"))
         self.pw_toggle.setChecked(on)
         self.pw_change.setEnabled(on)
+
+    # ---------- 在线授权 ----------
+
+    def _build_license(self):
+        card, lay = self._card(
+            "在线授权", "本软件由发卡服务授权，激活后每小时自动续期；短时断网不影响使用（Token 有效期 30 天）。"
+                       "换机或不再使用时注销本设备，可释放一个设备名额。")
+        self.lic_state = QLabel()
+        self.lic_state.setWordWrap(True)
+        self.lic_release = QPushButton("注销本设备（释放名额）")
+        self.lic_release.clicked.connect(self._release_license)
+        row = QHBoxLayout()
+        row.addWidget(self.lic_release)
+        row.addStretch()
+        lay.addWidget(self.lic_state)
+        lay.addLayout(row)
+        return card
+
+    def _refresh_license(self):
+        s = LC.status()
+        if s["active"]:
+            self.lic_state.setText("已授权：%s · 卡号 %s · 授权到期 %s · 机器码 %s" % (
+                s["customer"] or "（未填客户名）", s["key"], s["expiry"] or "买断", LC.machine_code()))
+            self.lic_release.setEnabled(True)
+        else:
+            self.lic_state.setText("<span style='color:#a4301c;font-weight:600;'>未激活或已过期</span>，"
+                                   "重启软件输入授权码完成激活。")
+            self.lic_release.setEnabled(False)
+
+    def _release_license(self):
+        if QMessageBox.question(self, "注销本设备",
+                                "注销后本软件需重新输入授权码才能使用，同时释放一个设备名额给新机器。确定注销吗？") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            LC.deactivate()
+            self._refresh_license()
+            QMessageBox.information(self, "注销本设备", "已注销并释放设备名额。重启软件后需重新激活。")
+        except Exception as e:
+            QMessageBox.warning(self, "注销失败", "请求未送达：%s\n本机授权未清除，可稍后再试。" % e)
 
     def toggle_password(self, checked):
         if checked and not password_exists():
@@ -3059,10 +3173,30 @@ class MainWindow(QMainWindow):
         hlay.setContentsMargins(8, 8, 8, 8)
         hlay.addWidget(self.tabs)
         self.setCentralWidget(holder)
+        # 在线授权心跳:启动 5 分钟后首跳,此后每 60 分钟续一次 Token。
+        # 断网/服务异常静默容忍(宽限期语义:Token 本身 30 天有效);被吊销才提示退出。
+        self._hb = QTimer(self)
+        self._hb.setInterval(60 * 60 * 1000)
+        self._hb.timeout.connect(self._heartbeat)
+        QTimer.singleShot(5 * 60 * 1000, self._heartbeat)
+        self._hb.start()
 
     def open_note(self, day):
         self.notes.open_day(day)
         self.tabs.setCurrentWidget(self.notes)
+
+    def _heartbeat(self):
+        """续在线授权 Token;吊销(服务端清过本地状态)则提示并退出,其余失败按宽限期继续。"""
+        if not LC.status()["active"]:
+            return
+        try:
+            st = LC.heartbeat()
+        except Exception:
+            return  # 网络异常:宽限期内继续用,下个小时再试
+        if not st["active"]:
+            QMessageBox.warning(self, APP_NAME,
+                                "在线授权已被停用（授权码被注销或吊销），软件即将退出。\n如有疑问请联系售卡方。")
+            self.close()  # 走 closeEvent 的线程清理后自然退出
 
     def write_note(self, day, body, heading=None):
         """把 AI 生成的小结（默认市场情绪章节，可用 heading 指定其他章节）写入当日笔记，并切换到资料库。"""
@@ -3100,6 +3234,11 @@ def main():
     # 仅当启动密码已开启时才要求输入
     if password_exists():
         dlg = PasswordDialog()
+        if dlg.exec() != QDialog.Accepted:
+            sys.exit(0)
+    # 在线授权闸:本地 Token 已过期/不存在时弹激活框,拒绝则退出
+    if not LC.status()["active"]:
+        dlg = LicenseDialog()
         if dlg.exec() != QDialog.Accepted:
             sys.exit(0)
     win = MainWindow()
