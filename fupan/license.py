@@ -1,4 +1,5 @@
-"""在线授权客户端：连 autobrowser 发卡服务（Cloudflare Worker）。
+"""在线授权客户端：连公共发卡服务 license-hub（Cloudflare Worker，
+源码 E:\workspace\2026\autobrowser-v1\license-server）。
 
 与 desktop/online-link.js 同一套协议，但只做「激活 / 心跳 / 释放 / 状态」，
 订单事件、远程指令、计费接码都是 AutoBrowser 专属，复盘助手用不到。
@@ -19,12 +20,12 @@ import uuid
 
 import data as D
 
-SERVER_URL = "https://abserver.baitiane.top"
+SERVER_URL = "https://license.baitiane.top"
 PRODUCT = "fupan"
 CLIENT_VERSION = "FuPan/1.0"
 TIMEOUT = 15
 
-# 服务端错误码（cf-worker/src/index.js ERR 表）；吊销要清本地状态，其余原样抛给 UI
+# 服务端错误码（E:\workspace\2026\autobrowser-v1\license-server\src\index.js ERR 表）；吊销要清本地状态，其余原样抛给 UI
 CODE_REVOKED = "LK-1002"
 
 
@@ -71,6 +72,9 @@ def _post(path, body, token=""):
         SERVER_URL + path,
         data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json",
+                 # 必须自带 UA：域名前面有 Cloudflare 浏览器完整性检查，会拦 Python 默认的
+                 # "Python-urllib/x.y"（HTTP 403、响应体 error code: 1010），请求根本到不了发卡服务
+                 "User-Agent": CLIENT_VERSION,
                  **({"Authorization": "Bearer " + token} if token else {})},
         method="POST")
     try:

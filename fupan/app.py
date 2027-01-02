@@ -10,7 +10,7 @@ import shutil
 import sys
 
 from PySide6.QtCore import QDate, QDir, QEvent, QFileInfo, QModelIndex, QPoint, QRect, QRectF, QSize, QSortFilterProxyModel, QThread, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QImageReader, QPalette, QTextCursor
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QImageReader, QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDoubleSpinBox, QFileDialog, QFileSystemModel,
     QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -40,9 +40,25 @@ RED, GREEN, GRAY, AMBER = QColor("#d0021b"), QColor("#1a9c4b"), QColor("#9aa1ad"
 APP_NAME = "复盘助手"
 
 
+def _res_path(name):
+    """随程序分发的资源文件（style.qss / app.ico）的路径，找不到返回 None。
+
+    先找程序目录下的（打包后仍可放在 exe 旁自行修改），没有再用打包时内置的那份
+    （PyInstaller 解包目录 sys._MEIPASS），只拷一个 exe 到别的电脑也齐全。
+    """
+    for d in (D.base_dir(), getattr(sys, "_MEIPASS", None)):
+        if d:
+            path = os.path.join(d, name)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
 def load_style():
     """加载全局样式表（style.qss）。"""
-    path = os.path.join(D.base_dir(), "style.qss")
+    path = _res_path("style.qss")
+    if not path:
+        return ""
     try:
         with open(path, encoding="utf-8") as f:
             return f.read()
@@ -3215,6 +3231,10 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    # 窗口 / 任务栏 / 标题栏图标（.ico 内含多个尺寸，Qt 按需要自动取）
+    icon = _res_path("app.ico")
+    if icon:
+        app.setWindowIcon(QIcon(icon))
     app.setStyle("Fusion")
     # 统一选中高亮为浅蓝，避免 Fusion 默认深蓝选中块（尤其文件树的展开箭头列）
     from PySide6.QtGui import QColor, QPalette
